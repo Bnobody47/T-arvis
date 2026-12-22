@@ -4,7 +4,7 @@ A fast, deterministic **keyword-only PDF search app** built with **Next.js**, **
 
 - **No AI runtime required:** Runs with zero LLM calls, zero embedding models, and zero vector database extensions (`pgvector` is not required).
 - **Exact & stemmed matching:** Uses PostgreSQL's `'english'` text search configuration so stop words (e.g., *how*, *of*, *the*) are dropped and word forms stem naturally (e.g., *day* matches *days*).
-- **Ranked OR-matching with highlights:** Matches passages containing *any* important query word, ranks passages with more matching terms / closer proximity higher via `ts_rank_cd`, and highlights every match in the UI with safe React `<mark>` rendering.
+- **Ranked OR-matching with extractive snippets:** Matches passages containing *any* important query word, ranks passages with more matching terms / closer proximity higher via `ts_rank_cd`, extracts the best-matching sentence(s) per result (with a **Show full passage** toggle), and highlights every match in the UI with safe React `<mark>` rendering.
 - **Dormant AI mode preserved:** AI/embedding/Ollama hooks remain cleanly isolated in `backend/ai_service.py` behind `SEARCH_MODE=ai` (off by default).
 
 ---

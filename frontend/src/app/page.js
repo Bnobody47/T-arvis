@@ -186,6 +186,7 @@ export default function HomePage() {
   const [query, setQuery] = useState("");
   const [lastQuery, setLastQuery] = useState("");
   const [results, setResults] = useState([]);
+  const [expandedIds, setExpandedIds] = useState(() => new Set());
   const [hasSearched, setHasSearched] = useState(false);
   const [searching, setSearching] = useState(false);
   const [searchError, setSearchError] = useState("");
@@ -390,6 +391,7 @@ export default function HomePage() {
 
     setSearching(true);
     setSearchError("");
+    setExpandedIds(new Set());
     setHasSearched(true);
     setLastQuery(trimmed);
 
@@ -429,8 +431,21 @@ export default function HomePage() {
     setQuery("");
     setLastQuery("");
     setResults([]);
+    setExpandedIds(new Set());
     setHasSearched(false);
     setSearchError("");
+  };
+
+  const toggleExpanded = (chunkId) => {
+    setExpandedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(chunkId)) {
+        next.delete(chunkId);
+      } else {
+        next.add(chunkId);
+      }
+      return next;
+    });
   };
 
   return (
@@ -691,8 +706,9 @@ export default function HomePage() {
               </button>
             </form>
             <p className="search-helper">
-              Matches exact words and word forms (for example, “day” matches
-              “days”). Results are ranked passages, not AI-generated answers.
+              Extracts the best-matching sentence(s) directly from your PDFs
+              with matched word forms highlighted (no AI). Expand any card to
+              read the full passage.
             </p>
           </div>
 
@@ -728,9 +744,9 @@ export default function HomePage() {
               </div>
               <h3 className="state-title">Search across your uploaded PDFs</h3>
               <p className="state-desc">
-                Enter keywords or a question above to find the top 5 matching
-                passages with highlighted terms and exact page numbers. No AI
-                model or Ollama server is required.
+                Enter keywords or a question above to extract the best-matching
+                sentence(s) from the top 5 results with highlighted terms and
+                exact page numbers. Expand any card to inspect the full passage.
               </p>
             </div>
           ) : results.length === 0 && !searchError ? (
@@ -758,38 +774,67 @@ export default function HomePage() {
               </div>
 
               <div className="results-list">
-                {results.map((result, index) => (
-                  <article key={result.chunk_id} className="result-card">
-                    <header className="result-card-header">
-                      <div className="result-source">
-                        <span className="rank-chip">#{index + 1}</span>
-                        <span className="result-filename">
-                          {result.filename}
-                        </span>
-                        <span className="result-sep" aria-hidden="true">
-                          ·
-                        </span>
-                        <span className="page-badge">
-                          Page {result.page_number}
-                        </span>
-                      </div>
-                      {typeof result.score === "number" && (
-                        <span
-                          className="score-badge"
-                          title="PostgreSQL ts_rank_cd relevance score"
-                        >
-                          Score {result.score.toFixed(3)}
-                        </span>
+                {results.map((result, index) => {
+                  const isTopMatch = index === 0;
+                  const isExpanded = expandedIds.has(result.chunk_id);
+                  const canExpand = Boolean(result.is_truncated);
+                  const textToShow =
+                    canExpand && !isExpanded
+                      ? result.snippet || result.highlighted_content
+                      : result.highlighted_content;
+
+                  return (
+                    <article
+                      key={result.chunk_id}
+                      className={`result-card${
+                        isTopMatch ? " result-card-top" : ""
+                      }`}
+                    >
+                      <header className="result-card-header">
+                        <div className="result-source">
+                          <span className="rank-chip">#{index + 1}</span>
+                          {isTopMatch && (
+                            <span className="best-match-badge">Best match</span>
+                          )}
+                          <span className="result-filename">
+                            {result.filename}
+                          </span>
+                          <span className="result-sep" aria-hidden="true">
+                            ·
+                          </span>
+                          <span className="page-badge">
+                            Page {result.page_number}
+                          </span>
+                        </div>
+                        {typeof result.score === "number" && (
+                          <span
+                            className="score-badge"
+                            title="PostgreSQL ts_rank_cd relevance score"
+                          >
+                            Score {result.score.toFixed(3)}
+                          </span>
+                        )}
+                      </header>
+                      <p className="result-passage">
+                        {renderHighlightedText(textToShow, result.content)}
+                      </p>
+                      {canExpand && (
+                        <div className="result-card-footer">
+                          <button
+                            type="button"
+                            className="expand-toggle-btn"
+                            aria-expanded={isExpanded}
+                            onClick={() => toggleExpanded(result.chunk_id)}
+                          >
+                            {isExpanded
+                              ? "Show key excerpt only ▲"
+                              : "Show full passage ▼"}
+                          </button>
+                        </div>
                       )}
-                    </header>
-                    <p className="result-passage">
-                      {renderHighlightedText(
-                        result.highlighted_content,
-                        result.content
-                      )}
-                    </p>
-                  </article>
-                ))}
+                    </article>
+                  );
+                })}
               </div>
             </>
           ) : null}

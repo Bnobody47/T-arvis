@@ -24,6 +24,46 @@ EMPTY_PDF_MESSAGE: Final[str] = (
 _BULLET_LINE_RE = re.compile(r"^(?:[-*•▪◦●]|\d+[.)]|[A-Za-z][.)])\s+")
 _SENTENCE_END_RE = re.compile(r"[.!?:;]$")
 
+_HL_TOKEN_RE = re.compile(r"\[\[HL\]\](.*?)\[\[/HL\]\]", re.DOTALL)
+_HL_TAG_RE = re.compile(r"\[\[/?HL\]\]")
+_SENTENCE_BOUNDARY_RE = re.compile(r"([.!?][\"')\]]*)(\s+)(?=(?:\[\[HL\]\])?[A-Z0-9\"'(\[])")
+_QUESTION_NUMERIC_RE = re.compile(
+    r"\b(?:how\s+many|how\s+much|how\s+long|how\s+often|number\s+of|percentage|percent|amount|when|date|deadline|duration)\b",
+    re.IGNORECASE,
+)
+_ABBREVIATIONS: Final[frozenset[str]] = frozenset(
+    {
+        "mr",
+        "mrs",
+        "ms",
+        "dr",
+        "prof",
+        "sr",
+        "jr",
+        "vs",
+        "etc",
+        "e.g",
+        "i.e",
+        "fig",
+        "no",
+        "inc",
+        "ltd",
+        "st",
+        "jan",
+        "feb",
+        "mar",
+        "apr",
+        "aug",
+        "sep",
+        "sept",
+        "oct",
+        "nov",
+        "dec",
+        "approx",
+        "dept",
+    }
+)
+
 
 class PDFProcessingError(Exception):
     """Base exception carrying an HTTP status code and user-facing detail."""
@@ -286,3 +326,160 @@ def extract_and_chunk_pdf(
         raise EmptyPDFTextError()
 
     return page_count, chunks
+
+
+def _is_abbreviation_before_dot(text_before_punct: str) -> bool:
+    """Return True if the token immediately preceding a period is an abbreviation or initial."""
+    plain = _HL_TAG_RE.sub("", text_before_punct).rstrip()
+    if not plain:
+        return False
+    last_word = plain.split()[-1].strip("\"'([")
+    lower = last_word.lower()
+    if lower in _ABBREVIATIONS:
+        return True
+    if len(last_word) == 1 and last_word.isalpha():
+        return True
+    # Catch dotted abbreviations such as "e.g" or "U.S"
+    if "." in lower and all(part.isalpha() and len(part) <= 2 for part in lower.split(".") if part):
+        return True
+    return False
+
+
+def _split_into_sentences(text: str) -> list[tuple[str, str]]:
+    """Split highlighted passage text into (sentence, trailing_separator) pairs.
+
+    Preserves [[HL]]...[[/HL]] tags intact and avoids splitting on decimals or
+    common abbreviations.
+    """
+    if not text:
+        return []
+
+    sentences: list[tuple[str, str]] = []
+    # Split on line breaks first so headings and bullet items stay distinct.
+    parts = re.split(r"(\n+)", text)
+
+    for idx in range(0, len(parts), 2):
+        segment = parts[idx].strip()
+        line_sep = parts[idx + 1] if idx + 1 < len(parts) else ""
+        if not segment:
+            continue
+
+        cursor = 0
+        for match in _SENTENCE_BOUNDARY_RE.finditer(segment):
+            punct_and_close = match.group(1)
+            ws = match.group(2)
+            # Only guard abbreviation rules on periods (not ? or !).
+            if punct_and_close.startswith(".") and _is_abbreviation_before_dot(
+                segment[cursor : match.start()]
+            ):
+                continue
+            piece = segment[cursor : match.end(1)].strip()
+            if piece:
+                sentences.append((piece, ws))
+            cursor = match.end()
+
+        tail = segment[cursor:].strip()
+        if tail:
+            sentences.append((tail, line_sep))
+
+    return sentences
+
+
+def extract_best_snippet(
+    highlighted_text: str,
+    query: str = "",
+    max_sentences: int = 2,
+    max_chars: int = 450,
+) -> tuple[str, bool]:
+    """Select the most relevant complete sentence(s) from ts_headline output.
+
+    Uses PostgreSQL's existing [[HL]]...[[/HL]] markers (already stemmed with
+    stop words removed) so extraction stays 100% deterministic and AI-free.
+
+    Returns (snippet_with_markers, is_truncated).
+    """
+    source = (highlighted_text or "").strip()
+    if not source:
+        return "", False
+
+    sentences = _split_into_sentences(source)
+    if len(sentences) <= 1:
+        return source, False
+
+    prefer_numeric = bool(_QUESTION_NUMERIC_RE.search(query or ""))
+
+    scored: list[tuple[float, int, int, str]] = []
+    for idx, (sent, _sep) in enumerate(sentences):
+        matches = _HL_TOKEN_RE.findall(sent)
+        total_hits = len(matches)
+        unique_hits = len({m.lower() for m in matches})
+        plain = _HL_TAG_RE.sub("", sent).strip()
+
+        score = unique_hits * 3.0 + min(total_hits, 6) * 0.5
+        if prefer_numeric and total_hits > 0 and re.search(r"\d", plain):
+            score += 0.75
+        # Slightly deprioritize ultra-short bare headings when a full matching sentence exists.
+        if total_hits > 0 and len(plain) < 40 and not plain.endswith((".", "?", "!")):
+            score -= 0.4
+
+        scored.append((score, total_hits, idx, plain))
+
+    # Fall back to the opening sentence(s) if no highlight markers were present.
+    if not any(total_hits > 0 for _s, total_hits, _i, _p in scored):
+        chosen = list(range(min(max_sentences, len(sentences))))
+    else:
+        ranked = sorted(scored, key=lambda item: (item[0], item[1], -item[2]), reverse=True)
+        best_idx = ranked[0][2]
+        best_plain = scored[best_idx][3]
+        chosen = [best_idx]
+        total_chars = len(best_plain)
+
+        if max_sentences > 1:
+            # If the top match is a short heading ending with ':', pull the next sentence in.
+            if (
+                best_idx + 1 < len(sentences)
+                and (best_plain.endswith(":") or len(best_plain) < 45)
+                and scored[best_idx + 1][1] == 0
+                and total_chars + len(scored[best_idx + 1][3]) <= max_chars
+            ):
+                chosen.append(best_idx + 1)
+                total_chars += len(scored[best_idx + 1][3])
+            else:
+                # Otherwise pick the strongest companion sentence that also matched.
+                candidates = [
+                    item
+                    for item in ranked[1:]
+                    if item[1] > 0
+                ]
+                # Lightly prefer an adjacent sentence on close scores for natural flow.
+                candidates.sort(
+                    key=lambda item: (
+                        item[0] + (0.4 if abs(item[2] - best_idx) == 1 else 0.0),
+                        item[1],
+                        -item[2],
+                    ),
+                    reverse=True,
+                )
+                for _score, _hits, idx, plain in candidates:
+                    if len(chosen) >= max_sentences:
+                        break
+                    if total_chars + len(plain) <= max_chars:
+                        chosen.append(idx)
+                        total_chars += len(plain)
+
+    chosen.sort()
+    is_truncated = len(chosen) < len(sentences)
+
+    parts: list[str] = []
+    for pos, idx in enumerate(chosen):
+        sent, sep = sentences[idx]
+        parts.append(sent)
+        if pos + 1 < len(chosen):
+            next_idx = chosen[pos + 1]
+            if next_idx == idx + 1:
+                parts.append("\n" if "\n" in sep else " ")
+            else:
+                parts.append(" … ")
+
+    snippet = "".join(parts).strip()
+    return snippet, is_truncated

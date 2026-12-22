@@ -19,6 +19,7 @@ from psycopg.errors import UniqueViolation
 from psycopg.rows import dict_row
 
 import config
+from pdf_utils import extract_best_snippet
 
 
 class DuplicateDocumentError(Exception):
@@ -310,16 +311,25 @@ def search_chunks_keyword(
             )
             rows = cur.fetchall()
 
-    return [
-        {
-            "chunk_id": int(row["id"]),
-            "document_id": int(row["document_id"]),
-            "filename": row["filename"],
-            "page_number": int(row["page_number"]),
-            "chunk_index": int(row["chunk_index"]),
-            "content": row["content"],
-            "highlighted_content": row["highlighted_content"],
-            "score": float(row["score"]),
-        }
-        for row in rows
-    ]
+    results: list[dict[str, Any]] = []
+    for row in rows:
+        highlighted = row["highlighted_content"]
+        snippet, is_truncated = extract_best_snippet(
+            highlighted,
+            query=cleaned_query,
+        )
+        results.append(
+            {
+                "chunk_id": int(row["id"]),
+                "document_id": int(row["document_id"]),
+                "filename": row["filename"],
+                "page_number": int(row["page_number"]),
+                "chunk_index": int(row["chunk_index"]),
+                "content": row["content"],
+                "highlighted_content": highlighted,
+                "snippet": snippet,
+                "is_truncated": is_truncated,
+                "score": float(row["score"]),
+            }
+        )
+    return results

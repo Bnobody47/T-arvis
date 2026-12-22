@@ -21,7 +21,7 @@ if str(BACKEND_DIR) not in sys.path:
 import config  # noqa: E402
 import db  # noqa: E402
 from main import app  # noqa: E402
-from pdf_utils import EMPTY_PDF_MESSAGE, chunk_text  # noqa: E402
+from pdf_utils import EMPTY_PDF_MESSAGE, chunk_text, extract_best_snippet  # noqa: E402
 
 
 def _build_pdf_bytes(pages: list[str]) -> bytes:
@@ -315,3 +315,95 @@ def test_keyword_search_or_stemming_stopwords_ranking_and_top_k(client: TestClie
     assert filtered_results[0]["document_id"] == other_id
     assert filtered_results[0]["filename"] == "Contractors.pdf"
     assert all(r["document_id"] != doc_id for r in filtered_results)
+
+
+def test_extract_best_snippet_unit_and_edge_cases() -> None:
+    # 1. Pulls the exact answer sentence out of a long multi-sentence chunk
+    long_highlighted = (
+        "Welcome to the company handbook for global operations. "
+        "Please read all sections carefully before signing the acknowledgment form. "
+        "Office kitchens are stocked with tea and coffee every morning. "
+        "Employees may submit [[HL]]annual[[/HL]] [[HL]]leave[[/HL]] requests inside the portal. "
+        "Full-time staff are entitled to 16 [[HL]]days[[/HL]] of [[HL]]annual[[/HL]] [[HL]]leave[[/HL]] per calendar year. "
+        "Security badges must remain visible while inside the building. "
+        "Parking permits are renewed each January by facilities."
+    )
+    snippet, is_truncated = extract_best_snippet(
+        long_highlighted, query="how many days of annual leave"
+    )
+    assert is_truncated is True
+    assert "16 [[HL]]days[[/HL]] of [[HL]]annual[[/HL]] [[HL]]leave[[/HL]]" in snippet
+    assert "Office kitchens" not in snippet
+    assert "Parking permits" not in snippet
+
+    # 2. Numeric tie-breaker prefers the factual answer sentence for "how many"
+    tied_text = (
+        "Staff may discuss [[HL]]days[[/HL]] of [[HL]]annual[[/HL]] [[HL]]leave[[/HL]] with managers. "
+        "Permanent staff receive 20 [[HL]]days[[/HL]] of [[HL]]annual[[/HL]] [[HL]]leave[[/HL]] annually."
+    )
+    tied_snippet, tied_truncated = extract_best_snippet(
+        tied_text,
+        query="how many days of annual leave",
+        max_sentences=1,
+    )
+    assert tied_truncated is True
+    assert "20 [[HL]]days[[/HL]]" in tied_snippet
+
+    # 3. Does not split on abbreviations (Dr., e.g.) or decimal numbers (16.5)
+    abbrev_text = (
+        "Contact Dr. Smith (e.g. via email) for 16.5 [[HL]]days[[/HL]] of [[HL]]leave[[/HL]]. "
+        "All other requests go to reception."
+    )
+    abbrev_snippet, abbrev_truncated = extract_best_snippet(
+        abbrev_text, query="days of leave", max_sentences=1
+    )
+    assert abbrev_truncated is True
+    assert abbrev_snippet.startswith("Contact Dr. Smith (e.g. via email) for 16.5")
+    assert "reception" not in abbrev_snippet
+
+    # 4. Short single-sentence text is not truncated
+    single = "Each working [[HL]]day[[/HL]] starts at 9:00 AM."
+    single_snippet, single_truncated = extract_best_snippet(single, query="day")
+    assert single_truncated is False
+    assert single_snippet == single
+
+    # 5. Short colon heading pairs with the following detail line
+    heading_text = (
+        "[[HL]]Carryover[[/HL]] rules:\n"
+        "Up to 5 unused days roll over into Q1.\n"
+        "Unrelated footer text sits here."
+    )
+    heading_snippet, heading_truncated = extract_best_snippet(
+        heading_text, query="carryover"
+    )
+    assert heading_truncated is True
+    assert "[[HL]]Carryover[[/HL]] rules:" in heading_snippet
+    assert "Up to 5 unused days roll over into Q1." in heading_snippet
+    assert "Unrelated footer" not in heading_snippet
+
+
+def test_search_api_returns_snippet_and_expandable_flag(client: TestClient) -> None:
+    long_page = (
+        "Welcome to the company handbook covering workplace norms and culture. "
+        "Please retain a copy of this policy for your personal records. "
+        "Conference rooms must be reserved through the shared calendar system. "
+        "Full-time staff are entitled to 16 days of annual leave each calendar year. "
+        "Office badge replacements are issued by building security on floor two. "
+        "Travel expense receipts are due within fourteen days of returning from a trip. "
+        "Hardware refreshes happen every three years for standard developer laptops."
+    )
+    pdf_bytes = _build_pdf_bytes([long_page])
+    upload = client.post(
+        "/upload",
+        files={"file": ("Policy_Long.pdf", io.BytesIO(pdf_bytes), "application/pdf")},
+    )
+    assert upload.status_code == 201
+
+    resp = client.post("/search", json={"query": "how many days of annual leave"})
+    assert resp.status_code == 200
+    top = resp.json()["results"][0]
+    assert top["is_truncated"] is True
+    assert "16 [[HL]]days[[/HL]] of [[HL]]annual[[/HL]] [[HL]]leave[[/HL]]" in top["snippet"]
+    assert "Conference rooms" not in top["snippet"]
+    assert "Conference rooms" in top["highlighted_content"]
+    assert len(top["snippet"]) < len(top["highlighted_content"])
