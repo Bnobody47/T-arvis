@@ -1,0 +1,91 @@
+"""Application configuration loaded from environment variables.
+
+SEARCH_MODE defaults to "keyword" (PostgreSQL Full-Text Search, zero AI/Ollama
+dependencies). "ai" is reserved for future semantic search / RAG integration.
+"""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+from typing import Final
+
+from dotenv import load_dotenv
+
+BACKEND_DIR: Final[Path] = Path(__file__).resolve().parent
+PROJECT_ROOT: Final[Path] = BACKEND_DIR.parent
+
+# Load backend/.env first, then optional project-root .env without overriding
+# environment variables already provided by the shell or test runner.
+load_dotenv(BACKEND_DIR / ".env", override=False)
+load_dotenv(PROJECT_ROOT / ".env", override=False)
+
+ALLOWED_SEARCH_MODES: Final[tuple[str, ...]] = ("keyword", "ai")
+
+
+def _parse_search_mode(raw: str | None) -> str:
+    mode = (raw or "keyword").strip().lower()
+    if mode not in ALLOWED_SEARCH_MODES:
+        allowed = ", ".join(ALLOWED_SEARCH_MODES)
+        raise ValueError(f"Invalid SEARCH_MODE {mode!r}. Allowed values: {allowed}.")
+    return mode
+
+
+def _parse_positive_int(name: str, default: int, *, allow_zero: bool = False) -> int:
+    raw = os.getenv(name)
+    if raw is None or raw.strip() == "":
+        return default
+    try:
+        value = int(raw.strip())
+    except ValueError as exc:
+        raise ValueError(f"{name} must be an integer, got {raw!r}.") from exc
+    if allow_zero:
+        if value < 0:
+            raise ValueError(f"{name} must be >= 0, got {value}.")
+    elif value <= 0:
+        raise ValueError(f"{name} must be > 0, got {value}.")
+    return value
+
+
+def _parse_origins(raw: str | None) -> list[str]:
+    if not raw or not raw.strip():
+        return ["http://localhost:3000", "http://127.0.0.1:3000"]
+    return [origin.strip() for origin in raw.split(",") if origin.strip()]
+
+
+# Operating mode
+SEARCH_MODE: str = _parse_search_mode(os.getenv("SEARCH_MODE"))
+
+# Database configuration
+DATABASE_URL: str = os.getenv(
+    "DATABASE_URL",
+    "postgresql://postgres:postgres@localhost:5432/pdf_search",
+).strip()
+
+# Upload, chunking, and search constants
+MAX_FILE_SIZE_MB: int = _parse_positive_int("MAX_FILE_SIZE_MB", 25)
+MAX_FILE_SIZE_BYTES: int = MAX_FILE_SIZE_MB * 1024 * 1024
+CHUNK_SIZE: int = _parse_positive_int("CHUNK_SIZE", 1200)
+CHUNK_OVERLAP: int = _parse_positive_int("CHUNK_OVERLAP", 150, allow_zero=True)
+SEARCH_TOP_K: int = _parse_positive_int("SEARCH_TOP_K", 5)
+
+if CHUNK_OVERLAP >= CHUNK_SIZE:
+    raise ValueError(
+        f"CHUNK_OVERLAP ({CHUNK_OVERLAP}) must be strictly less than CHUNK_SIZE ({CHUNK_SIZE})."
+    )
+
+# CORS
+CORS_ORIGINS: list[str] = _parse_origins(os.getenv("CORS_ORIGINS"))
+
+# Optional dormant AI / Ollama settings.
+# These remain unset/ignored when SEARCH_MODE == "keyword".
+OLLAMA_BASE_URL: str | None = os.getenv("OLLAMA_BASE_URL") or None
+OLLAMA_MODEL: str | None = os.getenv("OLLAMA_MODEL") or None
+EMBEDDING_MODEL: str | None = os.getenv("EMBEDDING_MODEL") or None
+EMBEDDING_DIM: int = _parse_positive_int("EMBEDDING_DIM", 768)
+OPENAI_API_KEY: str | None = os.getenv("OPENAI_API_KEY") or None
+
+
+def is_ai_mode() -> bool:
+    """Return True only when the app is explicitly running in AI mode."""
+    return SEARCH_MODE == "ai"

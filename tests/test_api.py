@@ -1,0 +1,317 @@
+"""End-to-end verification tests for the keyword-only PDF Search app.
+
+Requires DATABASE_URL to point at a writable PostgreSQL database (no pgvector
+and no Ollama required).
+"""
+
+from __future__ import annotations
+
+import io
+import sys
+from pathlib import Path
+
+import fitz  # PyMuPDF
+import pytest
+from fastapi.testclient import TestClient
+
+BACKEND_DIR = Path(__file__).resolve().parent.parent / "backend"
+if str(BACKEND_DIR) not in sys.path:
+    sys.path.insert(0, str(BACKEND_DIR))
+
+import config  # noqa: E402
+import db  # noqa: E402
+from main import app  # noqa: E402
+from pdf_utils import EMPTY_PDF_MESSAGE, chunk_text  # noqa: E402
+
+
+def _build_pdf_bytes(pages: list[str]) -> bytes:
+    """Create a valid PDF in memory containing the supplied text pages."""
+    doc = fitz.open()
+    try:
+        for text in pages:
+            page = doc.new_page(width=612, height=792)
+            if text:
+                rect = fitz.Rect(50, 50, 562, 742)
+                page.insert_textbox(rect, text, fontsize=10.5, fontname="helv")
+        return doc.tobytes()
+    finally:
+        doc.close()
+
+
+def _build_blank_pdf_bytes() -> bytes:
+    """Create a PDF with a blank page and zero selectable text (simulates scanned PDF)."""
+    doc = fitz.open()
+    try:
+        doc.new_page(width=612, height=792)
+        return doc.tobytes()
+    finally:
+        doc.close()
+
+
+@pytest.fixture()
+def client() -> TestClient:
+    """Reset the test database cleanly and yield a FastAPI TestClient."""
+    db.reset_database()
+    with TestClient(app) as test_client:
+        yield test_client
+
+
+def test_health_keyword_mode_without_ai(client: TestClient) -> None:
+    response = client.get("/health")
+    assert response.status_code == 200
+    assert response.json() == {"status": "ok", "mode": "keyword"}
+    assert config.SEARCH_MODE == "keyword"
+    assert config.MAX_FILE_SIZE_MB == 25
+    assert config.CHUNK_SIZE == 1200
+    assert config.CHUNK_OVERLAP == 150
+    assert config.SEARCH_TOP_K == 5
+
+
+def test_schema_has_fts_table_generated_column_and_gin_index(client: TestClient) -> None:
+    with db.get_connection() as conn:
+        with conn.cursor() as cur:
+            # Confirm documents & chunks exist and pgvector is NOT installed/required
+            cur.execute(
+                """
+                SELECT table_name
+                FROM information_schema.tables
+                WHERE table_schema = 'public'
+                  AND table_name IN ('documents', 'chunks');
+                """
+            )
+            tables = {row["table_name"] for row in cur.fetchall()}
+            assert tables == {"documents", "chunks"}
+
+            # Confirm search_vector is a stored generated tsvector column
+            cur.execute(
+                """
+                SELECT data_type, is_generated
+                FROM information_schema.columns
+                WHERE table_schema = 'public'
+                  AND table_name = 'chunks'
+                  AND column_name = 'search_vector';
+                """
+            )
+            col = cur.fetchone()
+            assert col is not None
+            assert col["data_type"] == "tsvector"
+            assert col["is_generated"] == "ALWAYS"
+
+            # Confirm GIN index exists
+            cur.execute(
+                """
+                SELECT indexdef
+                FROM pg_indexes
+                WHERE schemaname = 'public'
+                  AND tablename = 'chunks'
+                  AND indexname = 'idx_chunks_search_vector';
+                """
+            )
+            idx = cur.fetchone()
+            assert idx is not None
+            assert "using gin" in idx["indexdef"].lower()
+
+            # Confirm pgvector extension is NOT required or created
+            cur.execute("SELECT extname FROM pg_extension WHERE extname = 'vector';")
+            assert cur.fetchone() is None
+
+
+def test_chunk_text_prefers_sentence_boundaries_and_overlaps() -> None:
+    sentences = [
+        f"Sentence number {i} explains company policy regarding annual leave allowances clearly."
+        for i in range(1, 45)
+    ]
+    long_text = " ".join(sentences)
+    chunks = chunk_text(long_text, chunk_size=1200, chunk_overlap=150)
+
+    assert len(chunks) >= 3
+    for chunk in chunks[:-1]:
+        assert 600 <= len(chunk) <= 1200
+        assert chunk.endswith(".")
+
+    # Consecutive chunks should share meaningful overlapping text
+    for prev, curr in zip(chunks, chunks[1:]):
+        tail_words = prev[-180:].split()
+        overlap_probe = " ".join(tail_words[-6:])
+        assert overlap_probe in curr
+
+
+def test_upload_validation_and_deduplication(client: TestClient) -> None:
+    # 1. Reject non-PDF extension
+    r = client.post(
+        "/upload",
+        files={"file": ("notes.txt", io.BytesIO(b"hello world"), "text/plain")},
+    )
+    assert r.status_code == 400
+
+    # 2. Reject spoofed .pdf missing %PDF- magic header
+    r = client.post(
+        "/upload",
+        files={"file": ("fake.pdf", io.BytesIO(b"NOT A PDF FILE"), "application/pdf")},
+    )
+    assert r.status_code == 400
+    assert "%PDF-" in r.json()["detail"]
+
+    # 3. Reject file exceeding 25 MB
+    oversized = b"%PDF-1.4\n" + (b"0" * config.MAX_FILE_SIZE_BYTES)
+    r = client.post(
+        "/upload",
+        files={"file": ("huge.pdf", io.BytesIO(oversized), "application/pdf")},
+    )
+    assert r.status_code == 413
+    assert "25 MB" in r.json()["detail"]
+
+    # 4. Reject scanned/blank PDF with 422
+    blank_pdf = _build_blank_pdf_bytes()
+    r = client.post(
+        "/upload",
+        files={"file": ("scanned.pdf", io.BytesIO(blank_pdf), "application/pdf")},
+    )
+    assert r.status_code == 422
+    assert r.json()["detail"] == EMPTY_PDF_MESSAGE
+
+    # 5. Accept valid multi-page PDF and verify chunking metadata
+    long_page_1 = " ".join(
+        [
+            f"Paragraph {i}: Employees receive clear guidance on workplace conduct and benefits."
+            for i in range(1, 30)
+        ]
+    )
+    page_2 = "Full-time staff are entitled to 16 days of annual leave every calendar year."
+    pdf_bytes = _build_pdf_bytes([long_page_1, page_2])
+
+    r = client.post(
+        "/upload",
+        files={"file": ("HR_Policy.pdf", io.BytesIO(pdf_bytes), "application/pdf")},
+    )
+    assert r.status_code == 201
+    payload = r.json()
+    assert payload["mode"] == "keyword"
+    doc = payload["document"]
+    assert doc["filename"] == "HR_Policy.pdf"
+    assert doc["page_count"] == 2
+    assert payload["chunks_created"] >= 3
+
+    # 6. Duplicate upload returns 409 Conflict
+    dup = client.post(
+        "/upload",
+        files={"file": ("HR_Policy_copy.pdf", io.BytesIO(pdf_bytes), "application/pdf")},
+    )
+    assert dup.status_code == 409
+    assert dup.json()["detail"] == "This PDF has already been uploaded."
+
+    # 7. GET /documents lists uploaded file
+    docs_resp = client.get("/documents")
+    assert docs_resp.status_code == 200
+    docs = docs_resp.json()["documents"]
+    assert len(docs) == 1
+    assert docs[0]["id"] == doc["id"]
+    assert docs[0]["filename"] == "HR_Policy.pdf"
+    assert docs[0]["page_count"] == 2
+    assert docs[0]["file_size"] == len(pdf_bytes)
+    assert docs[0]["created_at"] is not None
+
+    # 8. DELETE cascades chunks
+    del_resp = client.delete(f"/documents/{doc['id']}")
+    assert del_resp.status_code == 200
+    assert del_resp.json() == {"deleted": True, "id": doc["id"]}
+    assert client.get("/documents").json()["documents"] == []
+    with db.get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT COUNT(*)::int AS cnt FROM chunks;")
+            assert cur.fetchone()["cnt"] == 0
+
+    # Deleting again returns 404
+    assert client.delete(f"/documents/{doc['id']}").status_code == 404
+
+
+def test_keyword_search_or_stemming_stopwords_ranking_and_top_k(client: TestClient) -> None:
+    pages = [
+        # Page 1: matches ALL key terms ("day", "annual", "leave") closely -> should rank #1
+        "Annual leave policy: every employee is entitled to 16 days of annual leave each year, and unused annual leave day balances may carry over.",
+        # Page 2: matches "annual" and "leave" (no "days")
+        "Requests for annual leave must be submitted through the HR portal two weeks in advance.",
+        # Page 3: matches stemmed singular "day" only
+        "Each working day begins at 9:00 AM and includes a scheduled lunch break.",
+        # Page 4: matches "leave" only (variant A)
+        "Parental leave forms are filed directly with payroll operations.",
+        # Page 5: matches "leave" only (variant B)
+        "Sick leave documentation is required after three consecutive absences.",
+        # Page 6: matches "leave" only (variant C)
+        "Bereavement leave provides paid time away for immediate family emergencies.",
+        # Page 7: unrelated content
+        "IT hardware refreshes occur every thirty-six months for engineering workstations.",
+    ]
+    pdf_bytes = _build_pdf_bytes(pages)
+    upload = client.post(
+        "/upload",
+        files={"file": ("Employee_Handbook.pdf", io.BytesIO(pdf_bytes), "application/pdf")},
+    )
+    assert upload.status_code == 201
+    doc_id = upload.json()["document"]["id"]
+
+    # Multi-word question with stop words ("how", "of") and plural ("days")
+    resp = client.post("/search", json={"query": "how many days of annual leave"})
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["mode"] == "keyword"
+    assert data["query"] == "how many days of annual leave"
+    results = data["results"]
+
+    # Capped at SEARCH_TOP_K = 5
+    assert len(results) == 5
+
+    # Multi-term match on Page 1 must rank first
+    assert results[0]["page_number"] == 1
+    assert results[0]["filename"] == "Employee_Handbook.pdf"
+    assert results[0]["score"] >= results[1]["score"]
+
+    # Highlight markers present and stop words ("how", "of") NOT highlighted
+    hl_top = results[0]["highlighted_content"]
+    assert "[[HL]]annual[[/HL]]" in hl_top or "[[HL]]Annual[[/HL]]" in hl_top
+    assert "[[HL]]days[[/HL]]" in hl_top
+    assert "[[HL]]day[[/HL]]" in hl_top
+    assert "[[HL]]leave[[/HL]]" in hl_top
+    assert "[[HL]]of[[/HL]]" not in hl_top
+    assert "[[HL]]how[[/HL]]" not in hl_top
+
+    # Single-word stemmed search ("day" matches "days" on page 1 AND "day" on page 3)
+    stem_resp = client.post("/search", json={"query": "day"})
+    assert stem_resp.status_code == 200
+    stem_pages = {item["page_number"] for item in stem_resp.json()["results"]}
+    assert {1, 3}.issubset(stem_pages)
+
+    # Stop words only & punctuation only return [] cleanly without SQL errors
+    for empty_semantic_query in ("how of the and", "??? !!! ---"):
+        sw_resp = client.post("/search", json={"query": empty_semantic_query})
+        assert sw_resp.status_code == 200
+        assert sw_resp.json()["results"] == []
+
+    # Nonsense query returns []
+    miss = client.post("/search", json={"query": "zxqvbnm plokijuhy"})
+    assert miss.status_code == 200
+    assert miss.json()["results"] == []
+
+    # Whitespace-only query returns 400
+    blank = client.post("/search", json={"query": "   \t  "})
+    assert blank.status_code == 400
+
+    # document_id filter works for future single-file search
+    other_pdf = _build_pdf_bytes(["Annual leave bonus rules for contractors."])
+    other_upload = client.post(
+        "/upload",
+        files={"file": ("Contractors.pdf", io.BytesIO(other_pdf), "application/pdf")},
+    )
+    assert other_upload.status_code == 201
+    other_id = other_upload.json()["document"]["id"]
+
+    filtered = client.post(
+        "/search",
+        json={"query": "annual leave", "document_id": other_id},
+    )
+    assert filtered.status_code == 200
+    filtered_results = filtered.json()["results"]
+    assert len(filtered_results) == 1
+    assert filtered_results[0]["document_id"] == other_id
+    assert filtered_results[0]["filename"] == "Contractors.pdf"
+    assert all(r["document_id"] != doc_id for r in filtered_results)

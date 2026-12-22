@@ -1,0 +1,26 @@
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+*.egg-info/
+
+# Environment files
+.env
+.env.local
+backend/.env
+frontend/.env.local
+
+# Node / Next.js
+node_modules/
+frontend/.next/
+frontend/out/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+
+# Project-local PostgreSQL dev data
+.pgdata/
+pg.log
