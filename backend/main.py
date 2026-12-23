@@ -37,6 +37,10 @@ class SearchRequest(BaseModel):
         le=50,
         description="Maximum number of ranked passages to return (defaults to SEARCH_TOP_K).",
     )
+    use_ai: Optional[bool] = Field(
+        default=None,
+        description="Override SEARCH_MODE per request (true = FTS + Ollama answer, false = keyword only).",
+    )
 
 
 async def _read_upload_with_limit(file: UploadFile, max_size_bytes: int) -> bytes:
@@ -79,6 +83,24 @@ app.add_middleware(
 def health() -> dict[str, str]:
     """Return service health and active search mode."""
     return {"status": "ok", "mode": config.SEARCH_MODE}
+
+
+@app.get("/ai/status")
+def ai_status() -> dict[str, Any]:
+    """Report optional Ollama availability without affecting /health."""
+    if not config.is_ai_mode():
+        return {
+            "enabled": False,
+            "vector_search": False,
+            "model": config.OLLAMA_MODEL,
+            "ollama": None,
+        }
+    return {
+        "enabled": True,
+        "vector_search": config.ENABLE_VECTOR_SEARCH,
+        "model": config.OLLAMA_MODEL,
+        "ollama": ai_service.check_ollama_status(),
+    }
 
 
 @app.get("/documents")
@@ -132,9 +154,10 @@ async def upload_pdf(file: UploadFile = File(...)) -> dict[str, Any]:
     except PDFProcessingError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
 
-    # Embeddings are completely skipped in keyword mode (SEARCH_MODE="keyword").
+    # Embeddings are skipped unless ENABLE_VECTOR_SEARCH=true in AI mode.
+    # Simple FTS + Ollama mode (SEARCH_MODE=ai) needs zero embeddings or pgvector.
     embeddings: Optional[list[list[float]]] = None
-    if config.is_ai_mode():
+    if config.is_vector_search_enabled():
         embeddings = ai_service.generate_embeddings([str(chunk["content"]) for chunk in chunks])
 
     try:
@@ -171,24 +194,16 @@ def search(payload: SearchRequest) -> dict[str, Any]:
 
     top_k = payload.limit if payload.limit is not None else config.SEARCH_TOP_K
 
-    if config.is_ai_mode():
-        try:
-            return ai_service.search_chunks_ai(
-                query=cleaned_query,
-                limit=top_k,
-                document_id=payload.document_id,
-            )
-        except NotImplementedError as exc:
-            raise HTTPException(
-                status_code=status.HTTP_501_NOT_IMPLEMENTED,
-                detail=str(exc),
-            ) from exc
-
     results = db.search_chunks_keyword(
         query=cleaned_query,
         limit=top_k,
         document_id=payload.document_id,
     )
+
+    use_ai = payload.use_ai if payload.use_ai is not None else config.is_ai_mode()
+    if use_ai:
+        return ai_service.answer_with_ollama(query=cleaned_query, passages=results)
+
     return {
         "mode": "keyword",
         "query": cleaned_query,

@@ -105,7 +105,7 @@ def init_db() -> None:
                     ON documents (created_at DESC);
                     """
                 )
-            if config.is_ai_mode():
+            if config.is_vector_search_enabled():
                 init_ai_schema(conn)
 
 
@@ -185,7 +185,7 @@ def save_document_with_chunks(
                     document_id = doc_row["id"]
 
                     chunk_ids: list[int] = []
-                    if config.is_ai_mode() and embeddings is not None:
+                    if config.is_vector_search_enabled() and embeddings is not None:
                         if len(embeddings) != len(chunks):
                             raise ValueError("embeddings length must match chunks length.")
                         for chunk in chunks:

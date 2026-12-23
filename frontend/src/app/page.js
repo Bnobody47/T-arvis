@@ -169,6 +169,8 @@ export default function HomePage() {
 
   const [backendStatus, setBackendStatus] = useState("checking"); // checking | online | offline
   const [searchMode, setSearchMode] = useState("keyword");
+  const [aiStatus, setAiStatus] = useState(null);
+  const [useAi, setUseAi] = useState(false);
 
   const [documents, setDocuments] = useState([]);
   const [loadingDocs, setLoadingDocs] = useState(true);
@@ -185,6 +187,9 @@ export default function HomePage() {
 
   const [query, setQuery] = useState("");
   const [lastQuery, setLastQuery] = useState("");
+  const [aiAnswer, setAiAnswer] = useState(null);
+  const [aiModel, setAiModel] = useState("");
+  const [aiError, setAiError] = useState("");
   const [results, setResults] = useState([]);
   const [expandedIds, setExpandedIds] = useState(() => new Set());
   const [hasSearched, setHasSearched] = useState(false);
@@ -200,7 +205,26 @@ export default function HomePage() {
       }
       const data = await response.json();
       setBackendStatus("online");
-      if (data?.mode) setSearchMode(data.mode);
+      const mode = data?.mode || "keyword";
+      setSearchMode(mode);
+      setUseAi(mode === "ai");
+
+      if (mode === "ai") {
+        try {
+          const aiResp = await fetch(`${API_BASE_URL}/ai/status`, {
+            cache: "no-store",
+          });
+          if (aiResp.ok) {
+            const aiData = await aiResp.json();
+            setAiStatus(aiData);
+            if (aiData?.model) setAiModel(aiData.model);
+          }
+        } catch {
+          setAiStatus(null);
+        }
+      } else {
+        setAiStatus(null);
+      }
     } catch {
       setBackendStatus("offline");
     }
@@ -391,15 +415,21 @@ export default function HomePage() {
 
     setSearching(true);
     setSearchError("");
+    setAiAnswer(null);
+    setAiError("");
     setExpandedIds(new Set());
     setHasSearched(true);
     setLastQuery(trimmed);
 
     try {
+      const payload = { query: trimmed };
+      if (searchMode === "ai") {
+        payload.use_ai = useAi;
+      }
       const response = await fetch(`${API_BASE_URL}/search`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ query: trimmed }),
+        body: JSON.stringify(payload),
       });
 
       if (!response.ok) {
@@ -414,7 +444,9 @@ export default function HomePage() {
 
       const data = await response.json();
       setResults(Array.isArray(data?.results) ? data.results : []);
-      if (data?.mode) setSearchMode(data.mode);
+      setAiAnswer(typeof data?.answer === "string" ? data.answer : null);
+      setAiError(typeof data?.ai_error === "string" ? data.ai_error : "");
+      if (data?.model) setAiModel(data.model);
       setBackendStatus("online");
     } catch {
       setSearchError(
@@ -430,6 +462,8 @@ export default function HomePage() {
   const clearSearch = () => {
     setQuery("");
     setLastQuery("");
+    setAiAnswer(null);
+    setAiError("");
     setResults([]);
     setExpandedIds(new Set());
     setHasSearched(false);
@@ -466,7 +500,10 @@ export default function HomePage() {
 
           <div className="topbar-badges">
             <span className="pill pill-mode">
-              Mode: {searchMode === "keyword" ? "Keyword Only" : searchMode.toUpperCase()}
+              Mode:{" "}
+              {searchMode === "ai"
+                ? `FTS + Ollama${aiModel ? ` · ${aiModel}` : ""}`
+                : "Keyword Only"}
             </span>
             <span className="pill">
               <span
@@ -705,11 +742,28 @@ export default function HomePage() {
                 )}
               </button>
             </form>
-            <p className="search-helper">
-              Extracts the best-matching sentence(s) directly from your PDFs
-              with matched word forms highlighted (no AI). Expand any card to
-              read the full passage.
-            </p>
+            <div className="search-meta-row">
+              <p className="search-helper">
+                {searchMode === "ai" && useAi
+                  ? "Finds matching PDF excerpts with PostgreSQL FTS, then asks local Ollama to write a short cited answer."
+                  : "Extracts the best-matching sentence(s) directly from your PDFs with matched word forms highlighted (no AI). Expand any card to read the full passage."}
+              </p>
+              {searchMode === "ai" && (
+                <label className="ai-toggle">
+                  <input
+                    type="checkbox"
+                    checked={useAi}
+                    onChange={(event) => setUseAi(event.target.checked)}
+                  />
+                  <span>AI answer (Ollama)</span>
+                </label>
+              )}
+            </div>
+            {searchMode === "ai" && aiStatus?.ollama?.error && (
+              <div className="banner banner-warning" role="status">
+                <span>{aiStatus.ollama.error}</span>
+              </div>
+            )}
           </div>
 
           {searchError && (
@@ -744,9 +798,9 @@ export default function HomePage() {
               </div>
               <h3 className="state-title">Search across your uploaded PDFs</h3>
               <p className="state-desc">
-                Enter keywords or a question above to extract the best-matching
-                sentence(s) from the top 5 results with highlighted terms and
-                exact page numbers. Expand any card to inspect the full passage.
+                {searchMode === "ai" && useAi
+                  ? "Ask a question above to get a concise, cited answer from local Ollama backed by the exact highlighted PDF excerpts."
+                  : "Enter keywords or a question above to extract the best-matching sentence(s) from the top 5 results with highlighted terms and exact page numbers. Expand any card to inspect the full passage."}
               </p>
             </div>
           ) : results.length === 0 && !searchError ? (
@@ -762,9 +816,31 @@ export default function HomePage() {
             </div>
           ) : results.length > 0 ? (
             <>
+              {aiError && (
+                <div className="banner banner-warning" role="status">
+                  <span>{aiError} Showing matching PDF excerpts below.</span>
+                </div>
+              )}
+
+              {aiAnswer && (
+                <section className="ai-answer-card" aria-label="AI answer">
+                  <div className="ai-answer-header">
+                    <span className="ai-answer-title">Answer</span>
+                    <span className="pill pill-mode">
+                      Ollama{aiModel ? ` · ${aiModel}` : ""}
+                    </span>
+                  </div>
+                  <p className="ai-answer-body">{aiAnswer}</p>
+                  <p className="ai-answer-footnote">
+                    Generated locally from the highlighted PDF excerpts below.
+                    Always verify against the cited page.
+                  </p>
+                </section>
+              )}
+
               <div className="results-header">
                 <p className="results-summary">
-                  Showing top{" "}
+                  {aiAnswer ? "Source excerpts — top " : "Showing top "}
                   <strong>
                     {results.length}{" "}
                     {results.length === 1 ? "passage" : "passages"}

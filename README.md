@@ -156,9 +156,29 @@ pytest tests/test_api.py -v
 
 ---
 
+## Optional: Enable Simple Ollama Q&A (FTS + Ollama)
+
+The simplest AI upgrade keeps your exact PostgreSQL FTS database (no `pgvector`, no embeddings, no re-uploading PDFs) and sends the top matching excerpts to a small local Ollama model to write a cited answer.
+
+1. Install Ollama (Windows: `winget install Ollama.Ollama`, or from https://ollama.com/download).
+2. Pull a small model (`llama3.2:3b` ≈ 2 GB for better grounded answers, or `llama3.2:1b` ≈ 1.3 GB if you want faster CPU responses):
+   ```powershell
+   ollama pull llama3.2:3b
+   ```
+3. Set in `backend/.env`:
+   ```env
+   SEARCH_MODE=ai
+   OLLAMA_BASE_URL=http://localhost:11434
+   OLLAMA_MODEL=llama3.2:3b
+   ENABLE_VECTOR_SEARCH=false
+   ```
+4. Restart FastAPI. The UI shows an **Answer** card above the highlighted PDF excerpts plus an **AI answer (Ollama)** toggle to switch back to instant keyword-only mode per query. If Ollama is stopped or the model isn't pulled yet, searches still return highlighted PDF excerpts with a clear status notice.
+
+---
+
 ## Roadmap
 
-- **Dormant AI mode (`SEARCH_MODE=ai`):** Re-enable vector/hybrid semantic search and grounded answer generation using the preserved hooks in `backend/ai_service.py` and `init_ai_schema()` in `backend/db.py`.
+- **Vector / hybrid semantic search (`ENABLE_VECTOR_SEARCH=true`):** Plug in `pgvector` embeddings using the preserved hooks in `backend/ai_service.py` and `init_ai_schema()` in `backend/db.py` so synonyms (*vacation* ↔ *annual leave*) also match.
 - **Single-file search & PDF page viewer:** Filter searches via `document_id` (already supported by `/search`) and open the matched PDF directly to `page_number`.
 - **Additional formats & OCR:** Plug DOCX, plain text, and OCR parsers for scanned PDFs into `backend/pdf_utils.py`.
 - **Auth & multi-user workspaces:** Per-user document isolation and access control.

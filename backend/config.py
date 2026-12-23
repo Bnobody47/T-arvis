@@ -47,6 +47,26 @@ def _parse_positive_int(name: str, default: int, *, allow_zero: bool = False) ->
     return value
 
 
+def _parse_bool(name: str, default: bool = False) -> bool:
+    raw = os.getenv(name)
+    if raw is None or raw.strip() == "":
+        return default
+    return raw.strip().lower() in ("1", "true", "yes", "on")
+
+
+def _parse_positive_float(name: str, default: float) -> float:
+    raw = os.getenv(name)
+    if raw is None or raw.strip() == "":
+        return default
+    try:
+        value = float(raw.strip())
+    except ValueError as exc:
+        raise ValueError(f"{name} must be a number, got {raw!r}.") from exc
+    if value <= 0:
+        raise ValueError(f"{name} must be > 0, got {value}.")
+    return value
+
+
 def _parse_origins(raw: str | None) -> list[str]:
     if not raw or not raw.strip():
         return ["http://localhost:3000", "http://127.0.0.1:3000"]
@@ -77,10 +97,15 @@ if CHUNK_OVERLAP >= CHUNK_SIZE:
 # CORS
 CORS_ORIGINS: list[str] = _parse_origins(os.getenv("CORS_ORIGINS"))
 
-# Optional dormant AI / Ollama settings.
-# These remain unset/ignored when SEARCH_MODE == "keyword".
-OLLAMA_BASE_URL: str | None = os.getenv("OLLAMA_BASE_URL") or None
-OLLAMA_MODEL: str | None = os.getenv("OLLAMA_MODEL") or None
+# Optional AI / Ollama settings.
+# These are never contacted when SEARCH_MODE == "keyword".
+# In SEARCH_MODE == "ai", the app uses PostgreSQL FTS + Ollama by default
+# (no pgvector or embedding model required). Set ENABLE_VECTOR_SEARCH=true
+# only if you later enable pgvector embeddings.
+ENABLE_VECTOR_SEARCH: bool = _parse_bool("ENABLE_VECTOR_SEARCH", default=False)
+OLLAMA_BASE_URL: str = (os.getenv("OLLAMA_BASE_URL") or "http://localhost:11434").strip()
+OLLAMA_MODEL: str = (os.getenv("OLLAMA_MODEL") or "llama3.2:3b").strip()
+OLLAMA_TIMEOUT_SECONDS: float = _parse_positive_float("OLLAMA_TIMEOUT_SECONDS", 120.0)
 EMBEDDING_MODEL: str | None = os.getenv("EMBEDDING_MODEL") or None
 EMBEDDING_DIM: int = _parse_positive_int("EMBEDDING_DIM", 768)
 OPENAI_API_KEY: str | None = os.getenv("OPENAI_API_KEY") or None
@@ -89,3 +114,8 @@ OPENAI_API_KEY: str | None = os.getenv("OPENAI_API_KEY") or None
 def is_ai_mode() -> bool:
     """Return True only when the app is explicitly running in AI mode."""
     return SEARCH_MODE == "ai"
+
+
+def is_vector_search_enabled() -> bool:
+    """Return True only when both AI mode and pgvector embeddings are enabled."""
+    return is_ai_mode() and ENABLE_VECTOR_SEARCH

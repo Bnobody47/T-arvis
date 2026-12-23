@@ -7,17 +7,22 @@ and no Ollama required).
 from __future__ import annotations
 
 import io
+import os
 import sys
 from pathlib import Path
 
 import fitz  # PyMuPDF
+import httpx
 import pytest
 from fastapi.testclient import TestClient
+
+os.environ.setdefault("SEARCH_MODE", "keyword")
 
 BACKEND_DIR = Path(__file__).resolve().parent.parent / "backend"
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
+import ai_service  # noqa: E402
 import config  # noqa: E402
 import db  # noqa: E402
 from main import app  # noqa: E402
@@ -407,3 +412,119 @@ def test_search_api_returns_snippet_and_expandable_flag(client: TestClient) -> N
     assert "Conference rooms" not in top["snippet"]
     assert "Conference rooms" in top["highlighted_content"]
     assert len(top["snippet"]) < len(top["highlighted_content"])
+
+
+def test_ollama_ai_mode_answer_fallback_and_no_match(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pdf_bytes = _build_pdf_bytes(
+        ["Full-time employees are entitled to 16 days of annual leave per calendar year."]
+    )
+    upload = client.post(
+        "/upload",
+        files={"file": ("HR_Policy.pdf", io.BytesIO(pdf_bytes), "application/pdf")},
+    )
+    assert upload.status_code == 201
+
+    # 1. Mocked Ollama success returns grounded answer + source excerpts
+    class _FakeResponse:
+        def __init__(self, status_code: int, payload: dict):
+            self.status_code = status_code
+            self._payload = payload
+
+        def raise_for_status(self) -> None:
+            if self.status_code >= 400:
+                raise httpx.HTTPStatusError(
+                    "error",
+                    request=httpx.Request("POST", "http://localhost:11434/api/chat"),
+                    response=httpx.Response(self.status_code),
+                )
+
+        def json(self) -> dict:
+            return self._payload
+
+    captured: dict = {}
+
+    def _fake_post(url: str, json: dict, timeout: float) -> _FakeResponse:
+        captured["url"] = url
+        captured["json"] = json
+        return _FakeResponse(
+            200,
+            {
+                "message": {
+                    "content": "Full-time employees get 16 days of annual leave per year [HR_Policy.pdf, Page 1]."
+                }
+            },
+        )
+
+    monkeypatch.setattr(httpx, "post", _fake_post)
+    resp = client.post(
+        "/search",
+        json={"query": "how many days of annual leave", "use_ai": True},
+    )
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["mode"] == "ai"
+    assert data["ai_error"] is None
+    assert "16 days" in data["answer"]
+    assert "[HR_Policy.pdf, Page 1]" in data["answer"]
+    assert len(data["results"]) == 1
+    assert captured["url"].endswith("/api/chat")
+    assert captured["json"]["model"] == config.OLLAMA_MODEL
+
+    # 2. Zero-match query skips calling Ollama completely
+    def _should_not_call(*_args, **_kwargs):
+        raise AssertionError("Ollama must not be called when FTS returns 0 passages")
+
+    monkeypatch.setattr(httpx, "post", _should_not_call)
+    miss = client.post(
+        "/search",
+        json={"query": "zxqvbnm plokijuhy", "use_ai": True},
+    )
+    assert miss.status_code == 200
+    miss_data = miss.json()
+    assert miss_data["mode"] == "ai"
+    assert miss_data["results"] == []
+    assert miss_data["answer"] == ai_service.NO_MATCH_ANSWER
+
+    # 3. Ollama offline degrades gracefully: returns passages + actionable ai_error
+    def _fake_connect_error(*_args, **_kwargs):
+        raise httpx.ConnectError("connection refused")
+
+    monkeypatch.setattr(httpx, "post", _fake_connect_error)
+    offline = client.post(
+        "/search",
+        json={"query": "annual leave", "use_ai": True},
+    )
+    assert offline.status_code == 200
+    offline_data = offline.json()
+    assert offline_data["mode"] == "ai"
+    assert offline_data["answer"] is None
+    assert "ollama pull" in offline_data["ai_error"]
+    assert len(offline_data["results"]) == 1
+
+    # 4. Model missing (404) gives exact pull command
+    monkeypatch.setattr(
+        httpx,
+        "post",
+        lambda *_args, **_kwargs: _FakeResponse(404, {"error": "model not found"}),
+    )
+    missing = client.post(
+        "/search",
+        json={"query": "annual leave", "use_ai": True},
+    )
+    assert missing.status_code == 200
+    assert missing.json()["answer"] is None
+    assert f"ollama pull {config.OLLAMA_MODEL}" in missing.json()["ai_error"]
+
+    # 5. Keyword mode /ai/status reports disabled cleanly without network calls
+    status_resp = client.get("/ai/status")
+    assert status_resp.status_code == 200
+    assert status_resp.json()["enabled"] is False
+    assert status_resp.json()["vector_search"] is False
+
+    # 6. ENABLE_VECTOR_SEARCH stays false by default in simple Ollama mode
+    monkeypatch.setattr(config, "SEARCH_MODE", "ai")
+    monkeypatch.setattr(config, "ENABLE_VECTOR_SEARCH", False)
+    assert config.is_ai_mode() is True
+    assert config.is_vector_search_enabled() is False
