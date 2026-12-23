@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager
-from typing import Any, Optional
+import json
+from typing import Any, Literal, Optional
 
 from fastapi import FastAPI, File, HTTPException, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 import ai_service
@@ -25,6 +27,11 @@ from pdf_utils import (
 UPLOAD_READ_CHUNK_BYTES = 1024 * 1024  # 1 MB
 
 
+class ChatMessage(BaseModel):
+    role: Literal["user", "assistant"]
+    content: str = Field(..., min_length=1, max_length=4000)
+
+
 class SearchRequest(BaseModel):
     query: str = Field(..., description="Keywords or natural-language question.")
     document_id: Optional[int] = Field(
@@ -40,6 +47,10 @@ class SearchRequest(BaseModel):
     use_ai: Optional[bool] = Field(
         default=None,
         description="Override SEARCH_MODE per request (true = FTS + Ollama answer, false = keyword only).",
+    )
+    history: Optional[list[ChatMessage]] = Field(
+        default=None,
+        description="Optional recent chat messages for multi-turn follow-up questions in AI mode.",
     )
 
 
@@ -202,10 +213,108 @@ def search(payload: SearchRequest) -> dict[str, Any]:
 
     use_ai = payload.use_ai if payload.use_ai is not None else config.is_ai_mode()
     if use_ai:
-        return ai_service.answer_with_ollama(query=cleaned_query, passages=results)
+        used_fallback_context = False
+        if not results:
+            results = db.get_ai_fallback_chunks(
+                query=cleaned_query,
+                limit=config.AI_MAX_CONTEXT_PASSAGES,
+                document_id=payload.document_id,
+            )
+            used_fallback_context = bool(results)
+        history_dicts = (
+            [msg.model_dump() for msg in payload.history]
+            if payload.history
+            else None
+        )
+        return ai_service.answer_with_ollama(
+            query=cleaned_query,
+            passages=results,
+            used_fallback_context=used_fallback_context,
+            history=history_dicts,
+        )
 
     return {
         "mode": "keyword",
         "query": cleaned_query,
         "results": results,
     }
+
+
+def _ndjson_line(payload: dict[str, Any]) -> str:
+    return json.dumps(payload, ensure_ascii=False) + "\n"
+
+
+@app.post("/chat/stream")
+def chat_stream(payload: SearchRequest) -> StreamingResponse:
+    """Stream RAG answer tokens as NDJSON right after returning retrieved PDF sources."""
+    cleaned_query = payload.query.strip()
+    if not cleaned_query:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Search query cannot be empty.",
+        )
+
+    top_k = payload.limit if payload.limit is not None else config.SEARCH_TOP_K
+    results = db.search_chunks_keyword(
+        query=cleaned_query,
+        limit=top_k,
+        document_id=payload.document_id,
+    )
+
+    use_ai = payload.use_ai if payload.use_ai is not None else config.is_ai_mode()
+    used_fallback_context = False
+    if use_ai and not results:
+        results = db.get_ai_fallback_chunks(
+            query=cleaned_query,
+            limit=config.AI_MAX_CONTEXT_PASSAGES,
+            document_id=payload.document_id,
+        )
+        used_fallback_context = bool(results)
+
+    history_dicts = (
+        [msg.model_dump() for msg in payload.history]
+        if payload.history
+        else None
+    )
+
+    def _event_stream() -> Iterator[str]:
+        yield _ndjson_line(
+            {
+                "type": "meta",
+                "mode": "ai" if use_ai else "keyword",
+                "query": cleaned_query,
+                "model": config.OLLAMA_MODEL if use_ai else None,
+                "used_fallback_context": used_fallback_context,
+                "results": results,
+            }
+        )
+
+        if not use_ai:
+            yield _ndjson_line({"type": "done"})
+            return
+
+        if not results:
+            yield _ndjson_line({"type": "token", "text": ai_service.NO_MATCH_ANSWER})
+            yield _ndjson_line({"type": "done"})
+            return
+
+        try:
+            for token in ai_service.stream_answer(
+                query=cleaned_query,
+                passages=results,
+                history=history_dicts,
+            ):
+                yield _ndjson_line({"type": "token", "text": token})
+        except ai_service.OllamaError as exc:
+            yield _ndjson_line({"type": "error", "error": str(exc)})
+        finally:
+            yield _ndjson_line({"type": "done"})
+
+    return StreamingResponse(
+        _event_stream(),
+        media_type="application/x-ndjson",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        },
+    )

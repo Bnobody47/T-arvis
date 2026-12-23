@@ -8,8 +8,15 @@ const API_BASE_URL = (
 
 const MAX_FILE_SIZE_MB = 25;
 const MAX_FILE_SIZE_BYTES = MAX_FILE_SIZE_MB * 1024 * 1024;
+const MAX_HISTORY_TURNS = 4;
 const HL_START = "[[HL]]";
 const HL_END = "[[/HL]]";
+
+const STARTER_PROMPTS = [
+  "Summarize this document",
+  "What is the name, email, or phone number?",
+  "What are the key skills or experience?",
+];
 
 function formatFileSize(bytes) {
   if (typeof bytes !== "number" || Number.isNaN(bytes)) return "";
@@ -50,7 +57,6 @@ function renderHighlightedText(highlightedText, fallbackText) {
     const contentStart = startIdx + HL_START.length;
     const endIdx = source.indexOf(HL_END, contentStart);
     if (endIdx === -1) {
-      // Unclosed marker — emit remaining text literally rather than dropping it.
       nodes.push(source.slice(startIdx));
       break;
     }
@@ -123,7 +129,7 @@ function FileIcon() {
   );
 }
 
-function SearchIcon({ size = 18 }) {
+function ChatIcon({ size = 20 }) {
   return (
     <svg
       width={size}
@@ -136,8 +142,40 @@ function SearchIcon({ size = 18 }) {
       strokeLinejoin="round"
       aria-hidden="true"
     >
-      <circle cx="11" cy="11" r="8" />
-      <line x1="21" y1="21" x2="16.65" y2="16.65" />
+      <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
+    </svg>
+  );
+}
+
+function SendIcon() {
+  return (
+    <svg
+      width="17"
+      height="17"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <line x1="22" y1="2" x2="11" y2="13" />
+      <polygon points="22 2 15 22 11 13 2 9 22 2" />
+    </svg>
+  );
+}
+
+function StopIcon() {
+  return (
+    <svg
+      width="14"
+      height="14"
+      viewBox="0 0 24 24"
+      fill="currentColor"
+      aria-hidden="true"
+    >
+      <rect x="5" y="5" width="14" height="14" rx="2.5" />
     </svg>
   );
 }
@@ -166,10 +204,14 @@ function TrashIcon() {
 
 export default function HomePage() {
   const fileInputRef = useRef(null);
+  const messagesEndRef = useRef(null);
+  const nextMessageIdRef = useRef(1);
+  const abortControllerRef = useRef(null);
 
   const [backendStatus, setBackendStatus] = useState("checking"); // checking | online | offline
   const [searchMode, setSearchMode] = useState("keyword");
   const [aiStatus, setAiStatus] = useState(null);
+  const [aiModel, setAiModel] = useState("");
   const [useAi, setUseAi] = useState(false);
 
   const [documents, setDocuments] = useState([]);
@@ -185,16 +227,11 @@ export default function HomePage() {
   const [confirmDeleteId, setConfirmDeleteId] = useState(null);
   const [deletingId, setDeletingId] = useState(null);
 
-  const [query, setQuery] = useState("");
-  const [lastQuery, setLastQuery] = useState("");
-  const [aiAnswer, setAiAnswer] = useState(null);
-  const [aiModel, setAiModel] = useState("");
-  const [aiError, setAiError] = useState("");
-  const [results, setResults] = useState([]);
-  const [expandedIds, setExpandedIds] = useState(() => new Set());
-  const [hasSearched, setHasSearched] = useState(false);
-  const [searching, setSearching] = useState(false);
-  const [searchError, setSearchError] = useState("");
+  const [draft, setDraft] = useState("");
+  const [messages, setMessages] = useState([]);
+  const [sending, setSending] = useState(false);
+  const [openSourcesByMsg, setOpenSourcesByMsg] = useState(() => new Set());
+  const [expandedChunks, setExpandedChunks] = useState(() => new Set());
 
   const fetchHealth = useCallback(async () => {
     try {
@@ -264,6 +301,10 @@ export default function HomePage() {
     fetchDocuments();
   }, [fetchHealth, fetchDocuments]);
 
+  useEffect(() => {
+    messagesEndRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
+  }, [messages, sending]);
+
   const handleUploadFile = useCallback(
     async (file) => {
       if (!file || uploading) return;
@@ -271,7 +312,6 @@ export default function HomePage() {
       setUploadError("");
       setUploadSuccess("");
 
-      // Client-side pre-validation before hitting the API
       if (!file.name.toLowerCase().endsWith(".pdf")) {
         setUploadError("Only PDF files (.pdf) are allowed.");
         return;
@@ -391,8 +431,17 @@ export default function HomePage() {
       }
 
       setDocuments((prev) => prev.filter((doc) => doc.id !== documentId));
-      setResults((prev) =>
-        prev.filter((item) => item.document_id !== documentId)
+      setMessages((prev) =>
+        prev.map((msg) =>
+          msg.role === "assistant" && Array.isArray(msg.sources)
+            ? {
+                ...msg,
+                sources: msg.sources.filter(
+                  (src) => src.document_id !== documentId
+                ),
+              }
+            : msg
+        )
       );
       setConfirmDeleteId(null);
     } catch {
@@ -405,79 +454,257 @@ export default function HomePage() {
     }
   };
 
-  const handleSearch = async (event) => {
-    event.preventDefault();
-    const trimmed = query.trim();
-    if (!trimmed) {
-      setSearchError("Enter at least one word to search.");
-      return;
-    }
+  const stopStreaming = useCallback(() => {
+    abortControllerRef.current?.abort();
+  }, []);
 
-    setSearching(true);
-    setSearchError("");
-    setAiAnswer(null);
-    setAiError("");
-    setExpandedIds(new Set());
-    setHasSearched(true);
-    setLastQuery(trimmed);
+  const sendMessage = useCallback(
+    async (rawQuestion) => {
+      const question = (rawQuestion ?? draft).trim();
+      if (!question || sending) return;
 
-    try {
-      const payload = { query: trimmed };
-      if (searchMode === "ai") {
-        payload.use_ai = useAi;
-      }
-      const response = await fetch(`${API_BASE_URL}/search`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
-      });
+      const userMsgId = nextMessageIdRef.current++;
+      const assistantMsgId = nextMessageIdRef.current++;
+      const startedAt = performance.now();
+      let firstTokenMs = null;
 
-      if (!response.ok) {
-        const message = await extractErrorMessage(
-          response,
-          "Search request failed."
+      // Build compact prior history for multi-turn follow-ups in AI mode
+      const historyPayload = messages
+        .filter(
+          (msg) =>
+            (msg.role === "user" || msg.role === "assistant") &&
+            typeof msg.content === "string" &&
+            msg.content.trim().length > 0 &&
+            !msg.isError &&
+            !msg.isStreaming
+        )
+        .slice(-MAX_HISTORY_TURNS)
+        .map((msg) => ({ role: msg.role, content: msg.content }));
+
+      const controller = new AbortController();
+      abortControllerRef.current = controller;
+
+      setMessages((prev) => [
+        ...prev,
+        { id: userMsgId, role: "user", content: question },
+        {
+          id: assistantMsgId,
+          role: "assistant",
+          mode: searchMode === "ai" && useAi ? "ai" : "keyword",
+          model: aiModel,
+          content: "",
+          hasAiAnswer: false,
+          aiError: "",
+          usedFallbackContext: false,
+          sources: [],
+          isStreaming: true,
+          firstTokenSec: null,
+          totalSec: null,
+        },
+      ]);
+      setDraft("");
+      setSending(true);
+
+      const updateAssistant = (updater) => {
+        setMessages((prev) =>
+          prev.map((msg) => (msg.id === assistantMsgId ? updater(msg) : msg))
         );
-        setSearchError(message);
-        setResults([]);
-        return;
-      }
+      };
 
-      const data = await response.json();
-      setResults(Array.isArray(data?.results) ? data.results : []);
-      setAiAnswer(typeof data?.answer === "string" ? data.answer : null);
-      setAiError(typeof data?.ai_error === "string" ? data.ai_error : "");
-      if (data?.model) setAiModel(data.model);
-      setBackendStatus("online");
-    } catch {
-      setSearchError(
-        `Unable to reach the backend at ${API_BASE_URL}. Make sure FastAPI is running.`
-      );
-      setResults([]);
-      setBackendStatus("offline");
-    } finally {
-      setSearching(false);
+      try {
+        const payload = { query: question };
+        if (searchMode === "ai") {
+          payload.use_ai = useAi;
+          if (useAi && historyPayload.length > 0) {
+            payload.history = historyPayload;
+          }
+        }
+
+        const response = await fetch(`${API_BASE_URL}/chat/stream`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+          signal: controller.signal,
+        });
+
+        if (!response.ok || !response.body) {
+          const message = await extractErrorMessage(
+            response,
+            "Request failed. Please try again."
+          );
+          updateAssistant((msg) => ({
+            ...msg,
+            content: message,
+            isError: true,
+            isStreaming: false,
+          }));
+          return;
+        }
+
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
+        let metaMode = searchMode === "ai" && useAi ? "ai" : "keyword";
+        let metaSourcesCount = 0;
+        let streamedText = "";
+        let streamError = "";
+
+        const handleLine = (rawLine) => {
+          const line = rawLine.trim();
+          if (!line) return;
+          let event;
+          try {
+            event = JSON.parse(line);
+          } catch {
+            return;
+          }
+
+          if (event.type === "meta") {
+            metaMode = event.mode || metaMode;
+            const sources = Array.isArray(event.results) ? event.results : [];
+            metaSourcesCount = sources.length;
+            if (event.model) setAiModel(event.model);
+
+            updateAssistant((msg) => ({
+              ...msg,
+              mode: metaMode,
+              model: event.model || msg.model,
+              usedFallbackContext: Boolean(event.used_fallback_context),
+              sources,
+              content:
+                metaMode === "keyword"
+                  ? sources.length > 0
+                    ? `Found ${sources.length} matching ${
+                        sources.length === 1 ? "excerpt" : "excerpts"
+                      } in your PDFs.`
+                    : "No matching passages found. Try different keywords—keyword search matches words rather than synonyms."
+                  : msg.content,
+            }));
+
+            // Auto-open sources immediately in keyword mode.
+            if (sources.length > 0 && metaMode !== "ai") {
+              setOpenSourcesByMsg((prev) => {
+                const next = new Set(prev);
+                next.add(assistantMsgId);
+                return next;
+              });
+            }
+          } else if (event.type === "token" && typeof event.text === "string") {
+            if (firstTokenMs === null) {
+              firstTokenMs = performance.now() - startedAt;
+            }
+            streamedText += event.text;
+            updateAssistant((msg) => ({
+              ...msg,
+              hasAiAnswer: true,
+              content: streamedText,
+              firstTokenSec: Number((firstTokenMs / 1000).toFixed(2)),
+            }));
+          } else if (event.type === "error" && typeof event.error === "string") {
+            streamError = event.error;
+            updateAssistant((msg) => ({
+              ...msg,
+              aiError: streamError,
+              content:
+                streamedText ||
+                (metaSourcesCount > 0
+                  ? "Ollama could not generate a written answer — showing matching PDF excerpts below."
+                  : streamError),
+            }));
+            if (metaSourcesCount > 0) {
+              setOpenSourcesByMsg((prev) => {
+                const next = new Set(prev);
+                next.add(assistantMsgId);
+                return next;
+              });
+            }
+          }
+        };
+
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const lines = buffer.split("\n");
+          buffer = lines.pop() ?? "";
+          for (const line of lines) {
+            handleLine(line);
+          }
+        }
+        if (buffer.trim()) {
+          handleLine(buffer);
+        }
+
+        const totalSec = Number(
+          ((performance.now() - startedAt) / 1000).toFixed(2)
+        );
+        updateAssistant((msg) => ({
+          ...msg,
+          isStreaming: false,
+          totalSec,
+        }));
+        setBackendStatus("online");
+      } catch (err) {
+        if (err?.name === "AbortError") {
+          const totalSec = Number(
+            ((performance.now() - startedAt) / 1000).toFixed(2)
+          );
+          updateAssistant((msg) => ({
+            ...msg,
+            isStreaming: false,
+            content: msg.content || "Generation stopped.",
+            totalSec,
+          }));
+          return;
+        }
+        updateAssistant((msg) => ({
+          ...msg,
+          content: `Unable to reach the backend at ${API_BASE_URL}. Make sure FastAPI is running.`,
+          isError: true,
+          isStreaming: false,
+        }));
+        setBackendStatus("offline");
+      } finally {
+        abortControllerRef.current = null;
+        setSending(false);
+      }
+    },
+    [aiModel, draft, messages, searchMode, sending, useAi]
+  );
+
+  const handleSubmit = (event) => {
+    event.preventDefault();
+    sendMessage();
+  };
+
+  const handleComposerKeyDown = (event) => {
+    if (event.key === "Enter" && !event.shiftKey) {
+      event.preventDefault();
+      sendMessage();
     }
   };
 
-  const clearSearch = () => {
-    setQuery("");
-    setLastQuery("");
-    setAiAnswer(null);
-    setAiError("");
-    setResults([]);
-    setExpandedIds(new Set());
-    setHasSearched(false);
-    setSearchError("");
+  const clearChat = () => {
+    setMessages([]);
+    setOpenSourcesByMsg(new Set());
+    setExpandedChunks(new Set());
   };
 
-  const toggleExpanded = (chunkId) => {
-    setExpandedIds((prev) => {
+  const toggleSourcesDrawer = (msgId) => {
+    setOpenSourcesByMsg((prev) => {
       const next = new Set(prev);
-      if (next.has(chunkId)) {
-        next.delete(chunkId);
-      } else {
-        next.add(chunkId);
-      }
+      if (next.has(msgId)) next.delete(msgId);
+      else next.add(msgId);
+      return next;
+    });
+  };
+
+  const toggleChunkExpand = (msgId, chunkId) => {
+    const key = `${msgId}-${chunkId}`;
+    setExpandedChunks((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
       return next;
     });
   };
@@ -491,9 +718,10 @@ export default function HomePage() {
               T
             </div>
             <div>
-              <h1 className="brand-title">T-arvis PDF Search</h1>
+              <h1 className="brand-title">T-arvis PDF Chat</h1>
               <p className="brand-subtitle">
-                Fast, deterministic search powered by PostgreSQL Full-Text Search
+                Grounded RAG chat powered by PostgreSQL FTS
+                {searchMode === "ai" ? " + local Ollama" : ""}
               </p>
             </div>
           </div>
@@ -525,7 +753,7 @@ export default function HomePage() {
         </div>
       </header>
 
-      <main className="workspace">
+      <main className="workspace workspace-chat">
         {/* Left Panel: PDF Management */}
         <aside className="panel sidebar-panel" aria-label="PDF management">
           <div className="panel-header">
@@ -629,8 +857,7 @@ export default function HomePage() {
             ) : documents.length === 0 ? (
               <div className="empty-sidebar">
                 <strong>No PDFs uploaded yet</strong>
-                Upload a PDF above to extract and index its text for instant
-                keyword search.
+                Upload a PDF above to start chatting with it.
               </div>
             ) : (
               <ul className="doc-list">
@@ -700,54 +927,14 @@ export default function HomePage() {
           </div>
         </aside>
 
-        {/* Right Panel: Search & Results */}
-        <section className="search-column" aria-label="Search and results">
-          <div className="panel search-card">
-            <form className="search-form" onSubmit={handleSearch}>
-              <div className="search-input-wrap">
-                <span className="search-leading-icon">
-                  <SearchIcon size={18} />
-                </span>
-                <input
-                  type="text"
-                  className="search-input"
-                  aria-label="Search PDF passages"
-                  placeholder="Ask a question or enter keywords (e.g., how many days of annual leave)"
-                  value={query}
-                  onChange={(event) => setQuery(event.target.value)}
-                />
-                {query && (
-                  <button
-                    type="button"
-                    className="clear-input-btn"
-                    aria-label="Clear search"
-                    onClick={clearSearch}
-                  >
-                    ×
-                  </button>
-                )}
-              </div>
-              <button
-                type="submit"
-                className="search-submit-btn"
-                disabled={searching}
-              >
-                {searching ? (
-                  <>
-                    <span className="spinner" />
-                    Searching…
-                  </>
-                ) : (
-                  "Search"
-                )}
-              </button>
-            </form>
-            <div className="search-meta-row">
-              <p className="search-helper">
-                {searchMode === "ai" && useAi
-                  ? "Finds matching PDF excerpts with PostgreSQL FTS, then asks local Ollama to write a short cited answer."
-                  : "Extracts the best-matching sentence(s) directly from your PDFs with matched word forms highlighted (no AI). Expand any card to read the full passage."}
-              </p>
+        {/* Right Panel: RAG Chat */}
+        <section className="panel chat-panel" aria-label="Chat with your PDFs">
+          <div className="chat-header">
+            <div className="chat-header-title">
+              <ChatIcon size={18} />
+              <span>Ask your documents</span>
+            </div>
+            <div className="chat-header-actions">
               {searchMode === "ai" && (
                 <label className="ai-toggle">
                   <input
@@ -758,162 +945,283 @@ export default function HomePage() {
                   <span>AI answer (Ollama)</span>
                 </label>
               )}
+              {messages.length > 0 && (
+                <button
+                  type="button"
+                  className="btn-xs"
+                  onClick={clearChat}
+                  disabled={sending}
+                >
+                  Clear chat
+                </button>
+              )}
             </div>
-            {searchMode === "ai" && aiStatus?.ollama?.error && (
+          </div>
+
+          {searchMode === "ai" && aiStatus?.ollama?.error && (
+            <div className="chat-banner-wrap">
               <div className="banner banner-warning" role="status">
                 <span>{aiStatus.ollama.error}</span>
               </div>
-            )}
-          </div>
-
-          {searchError && (
-            <div className="banner banner-error" role="alert">
-              <span>{searchError}</span>
-              <button
-                type="button"
-                className="banner-dismiss"
-                aria-label="Dismiss search error"
-                onClick={() => setSearchError("")}
-              >
-                ×
-              </button>
             </div>
           )}
 
-          {searching ? (
-            <div className="results-list" aria-live="polite" aria-busy="true">
-              {[0, 1, 2].map((idx) => (
-                <div key={idx} className="skeleton-card">
-                  <div className="skeleton-line short" />
-                  <div className="skeleton-line" />
-                  <div className="skeleton-line medium" />
-                  <div className="skeleton-line" />
+          <div className="chat-messages" role="log" aria-live="polite">
+            {messages.length === 0 ? (
+              <div className="chat-empty">
+                <div className="state-icon">
+                  <ChatIcon size={22} />
                 </div>
-              ))}
-            </div>
-          ) : !hasSearched ? (
-            <div className="state-card">
-              <div className="state-icon">
-                <SearchIcon size={22} />
-              </div>
-              <h3 className="state-title">Search across your uploaded PDFs</h3>
-              <p className="state-desc">
-                {searchMode === "ai" && useAi
-                  ? "Ask a question above to get a concise, cited answer from local Ollama backed by the exact highlighted PDF excerpts."
-                  : "Enter keywords or a question above to extract the best-matching sentence(s) from the top 5 results with highlighted terms and exact page numbers. Expand any card to inspect the full passage."}
-              </p>
-            </div>
-          ) : results.length === 0 && !searchError ? (
-            <div className="state-card" role="status">
-              <div className="state-icon">
-                <SearchIcon size={22} />
-              </div>
-              <h3 className="state-title">No matching passages found</h3>
-              <p className="state-desc">
-                Try different keywords—keyword search matches words rather than
-                synonyms.
-              </p>
-            </div>
-          ) : results.length > 0 ? (
-            <>
-              {aiError && (
-                <div className="banner banner-warning" role="status">
-                  <span>{aiError} Showing matching PDF excerpts below.</span>
-                </div>
-              )}
-
-              {aiAnswer && (
-                <section className="ai-answer-card" aria-label="AI answer">
-                  <div className="ai-answer-header">
-                    <span className="ai-answer-title">Answer</span>
-                    <span className="pill pill-mode">
-                      Ollama{aiModel ? ` · ${aiModel}` : ""}
-                    </span>
-                  </div>
-                  <p className="ai-answer-body">{aiAnswer}</p>
-                  <p className="ai-answer-footnote">
-                    Generated locally from the highlighted PDF excerpts below.
-                    Always verify against the cited page.
-                  </p>
-                </section>
-              )}
-
-              <div className="results-header">
-                <p className="results-summary">
-                  {aiAnswer ? "Source excerpts — top " : "Showing top "}
-                  <strong>
-                    {results.length}{" "}
-                    {results.length === 1 ? "passage" : "passages"}
-                  </strong>{" "}
-                  for “{lastQuery}”
+                <h2 className="state-title">Chat with your uploaded PDFs</h2>
+                <p className="state-desc">
+                  {searchMode === "ai" && useAi
+                    ? "Ask a question below. T-arvis retrieves the most relevant PDF chunks from PostgreSQL and asks local Ollama to answer directly with cited sources."
+                    : "Enter keywords or a question below to extract matching PDF passages with exact page numbers."}
                 </p>
+                {documents.length > 0 && (
+                  <div className="starter-chips">
+                    {STARTER_PROMPTS.map((prompt) => (
+                      <button
+                        key={prompt}
+                        type="button"
+                        className="starter-chip"
+                        onClick={() => sendMessage(prompt)}
+                        disabled={sending}
+                      >
+                        {prompt}
+                      </button>
+                    ))}
+                  </div>
+                )}
               </div>
-
-              <div className="results-list">
-                {results.map((result, index) => {
-                  const isTopMatch = index === 0;
-                  const isExpanded = expandedIds.has(result.chunk_id);
-                  const canExpand = Boolean(result.is_truncated);
-                  const textToShow =
-                    canExpand && !isExpanded
-                      ? result.snippet || result.highlighted_content
-                      : result.highlighted_content;
-
+            ) : (
+              messages.map((msg) => {
+                if (msg.role === "user") {
                   return (
-                    <article
-                      key={result.chunk_id}
-                      className={`result-card${
-                        isTopMatch ? " result-card-top" : ""
+                    <div key={msg.id} className="chat-row chat-row-user">
+                      <div className="chat-bubble chat-bubble-user">
+                        {msg.content}
+                      </div>
+                    </div>
+                  );
+                }
+
+                const sources = Array.isArray(msg.sources) ? msg.sources : [];
+                const sourcesOpen = openSourcesByMsg.has(msg.id);
+
+                return (
+                  <div key={msg.id} className="chat-row chat-row-assistant">
+                    <div
+                      className={`chat-bubble chat-bubble-assistant${
+                        msg.isError ? " is-error" : ""
                       }`}
                     >
-                      <header className="result-card-header">
-                        <div className="result-source">
-                          <span className="rank-chip">#{index + 1}</span>
-                          {isTopMatch && (
-                            <span className="best-match-badge">Best match</span>
-                          )}
-                          <span className="result-filename">
-                            {result.filename}
-                          </span>
-                          <span className="result-sep" aria-hidden="true">
-                            ·
-                          </span>
-                          <span className="page-badge">
-                            Page {result.page_number}
-                          </span>
-                        </div>
-                        {typeof result.score === "number" && (
-                          <span
-                            className="score-badge"
-                            title="PostgreSQL ts_rank_cd relevance score"
-                          >
-                            Score {result.score.toFixed(3)}
+                      <div className="assistant-meta">
+                        <span className="assistant-label">
+                          {msg.mode === "ai" && (msg.hasAiAnswer || msg.isStreaming)
+                            ? `T-arvis · Ollama${msg.model ? ` (${msg.model})` : ""}`
+                            : "T-arvis · Keyword Retrieval"}
+                        </span>
+                        {!msg.isStreaming && msg.totalSec !== null && (
+                          <span className="latency-pill">
+                            {msg.firstTokenSec !== null
+                              ? `First token ${msg.firstTokenSec}s · Total ${msg.totalSec}s`
+                              : `${msg.totalSec}s`}
                           </span>
                         )}
-                      </header>
-                      <p className="result-passage">
-                        {renderHighlightedText(textToShow, result.content)}
-                      </p>
-                      {canExpand && (
-                        <div className="result-card-footer">
-                          <button
-                            type="button"
-                            className="expand-toggle-btn"
-                            aria-expanded={isExpanded}
-                            onClick={() => toggleExpanded(result.chunk_id)}
-                          >
-                            {isExpanded
-                              ? "Show key excerpt only ▲"
-                              : "Show full passage ▼"}
-                          </button>
+                      </div>
+
+                      {msg.aiError && (
+                        <div className="banner banner-warning" role="status">
+                          <span>{msg.aiError}</span>
                         </div>
                       )}
-                    </article>
-                  );
-                })}
-              </div>
-            </>
-          ) : null}
+
+                      {msg.isStreaming && !msg.content ? (
+                        <div className="thinking-inline">
+                          <span className="spinner" />
+                          <span>
+                            {msg.mode === "ai"
+                              ? "Searching PDFs & generating reply…"
+                              : "Searching PDFs…"}
+                          </span>
+                        </div>
+                      ) : (
+                        <p className="assistant-text">
+                          {msg.content}
+                          {msg.isStreaming && (
+                            <span
+                              className="stream-cursor"
+                              aria-hidden="true"
+                            />
+                          )}
+                        </p>
+                      )}
+
+                      {msg.hasAiAnswer && msg.usedFallbackContext && (
+                        <p className="assistant-note">
+                          No exact keywords matched — answered from contact or
+                          opening excerpts below.
+                        </p>
+                      )}
+
+                      {sources.length > 0 && (
+                        <div className="sources-block">
+                          <button
+                            type="button"
+                            className="sources-toggle"
+                            aria-expanded={sourcesOpen}
+                            onClick={() => toggleSourcesDrawer(msg.id)}
+                          >
+                            <span>
+                              Sources ({sources.length}){" "}
+                              {sourcesOpen ? "▲" : "▼"}
+                            </span>
+                            {!sourcesOpen && (
+                              <span className="source-chips-inline">
+                                {sources.slice(0, 3).map((src) => (
+                                  <span
+                                    key={`${msg.id}-chip-${src.chunk_id}`}
+                                    className="source-mini-chip"
+                                  >
+                                    {src.filename} · p.{src.page_number}
+                                  </span>
+                                ))}
+                              </span>
+                            )}
+                          </button>
+
+                          {sourcesOpen && (
+                            <div className="sources-list">
+                              {sources.map((src, index) => {
+                                const chunkKey = `${msg.id}-${src.chunk_id}`;
+                                const isExpanded = expandedChunks.has(chunkKey);
+                                const canExpand = Boolean(src.is_truncated);
+                                const textToShow =
+                                  canExpand && !isExpanded
+                                    ? src.snippet || src.highlighted_content
+                                    : src.highlighted_content;
+
+                                return (
+                                  <article
+                                    key={chunkKey}
+                                    className={`source-card${
+                                      index === 0 ? " result-card-top" : ""
+                                    }`}
+                                  >
+                                    <header className="result-card-header">
+                                      <div className="result-source">
+                                        <span className="rank-chip">
+                                          #{index + 1}
+                                        </span>
+                                        {index === 0 && (
+                                          <span className="best-match-badge">
+                                            Best match
+                                          </span>
+                                        )}
+                                        <span className="result-filename">
+                                          {src.filename}
+                                        </span>
+                                        <span
+                                          className="result-sep"
+                                          aria-hidden="true"
+                                        >
+                                          ·
+                                        </span>
+                                        <span className="page-badge">
+                                          Page {src.page_number}
+                                        </span>
+                                      </div>
+                                      {typeof src.score === "number" &&
+                                        src.score > 0 && (
+                                          <span className="score-badge">
+                                            Score {src.score.toFixed(3)}
+                                          </span>
+                                        )}
+                                    </header>
+                                    <p className="source-passage">
+                                      {renderHighlightedText(
+                                        textToShow,
+                                        src.content
+                                      )}
+                                    </p>
+                                    {canExpand && (
+                                      <div className="result-card-footer">
+                                        <button
+                                          type="button"
+                                          className="expand-toggle-btn"
+                                          aria-expanded={isExpanded}
+                                          onClick={() =>
+                                            toggleChunkExpand(
+                                              msg.id,
+                                              src.chunk_id
+                                            )
+                                          }
+                                        >
+                                          {isExpanded
+                                            ? "Show key excerpt only ▲"
+                                            : "Show full passage ▼"}
+                                        </button>
+                                      </div>
+                                    )}
+                                  </article>
+                                );
+                              })}
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                );
+              })
+            )}
+
+            <div ref={messagesEndRef} />
+          </div>
+
+          <form className="chat-composer" onSubmit={handleSubmit}>
+            <div className="composer-row">
+              <textarea
+                rows={1}
+                className="composer-input"
+                aria-label="Ask a question about your PDFs"
+                placeholder={
+                  messages.length > 0
+                    ? "Ask a follow-up question…"
+                    : "Ask a question about your PDFs…"
+                }
+                value={draft}
+                onChange={(event) => setDraft(event.target.value)}
+                onKeyDown={handleComposerKeyDown}
+              />
+              {sending ? (
+                <button
+                  type="button"
+                  className="composer-stop-btn"
+                  onClick={stopStreaming}
+                  aria-label="Stop generating"
+                >
+                  <StopIcon />
+                  <span>Stop</span>
+                </button>
+              ) : (
+                <button
+                  type="submit"
+                  className="composer-send-btn"
+                  disabled={!draft.trim()}
+                  aria-label="Send message"
+                >
+                  <SendIcon />
+                  <span>Send</span>
+                </button>
+              )}
+            </div>
+            <p className="composer-hint">
+              Enter to send · Shift+Enter for new line · Answers are grounded in
+              your uploaded PDFs.
+            </p>
+          </form>
         </section>
       </main>
     </div>

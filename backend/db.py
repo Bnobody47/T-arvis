@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
+import re
 from typing import Any, Optional
 
 import psycopg
@@ -333,3 +334,113 @@ def search_chunks_keyword(
             }
         )
     return results
+
+
+_EMAIL_QUERY_RE = re.compile(r"\b(?:email|e-mail|mail|gmail)\b", re.IGNORECASE)
+_PHONE_QUERY_RE = re.compile(
+    r"\b(?:phone|number|tel|telephone|mobile|cell|call|whatsapp|contact)\b",
+    re.IGNORECASE,
+)
+_LINK_QUERY_RE = re.compile(
+    r"\b(?:website|url|link|github|linkedin|portfolio)\b",
+    re.IGNORECASE,
+)
+
+_EMAIL_CONTENT_REGEX = r"[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}"
+_PHONE_CONTENT_REGEX = r"\+?[0-9][0-9\s().-]{6,}[0-9]"
+_LINK_CONTENT_REGEX = r"(https?://|www\.|linkedin|github|portfolio)"
+
+
+def _format_fallback_row(row: dict[str, Any], max_chars: int = 380) -> dict[str, Any]:
+    content = str(row["content"])
+    is_truncated = len(content) > max_chars
+    snippet = content[:max_chars].rsplit(" ", 1)[0].strip() + " …" if is_truncated else content
+    return {
+        "chunk_id": int(row["id"]),
+        "document_id": int(row["document_id"]),
+        "filename": row["filename"],
+        "page_number": int(row["page_number"]),
+        "chunk_index": int(row["chunk_index"]),
+        "content": content,
+        "highlighted_content": content,
+        "snippet": snippet,
+        "is_truncated": is_truncated,
+        "score": 0.0,
+    }
+
+
+def get_ai_fallback_chunks(
+    query: str,
+    limit: int = config.AI_MAX_CONTEXT_PASSAGES,
+    document_id: Optional[int] = None,
+) -> list[dict[str, Any]]:
+    """Retrieve pattern-matched or opening chunks when FTS finds 0 literal hits.
+
+    Used only in AI mode so questions like "what is the name or phone number"
+    or "what is the email" still find CVs, invoices, and headers that contain
+    the value (e.g., "+251 940819290") without the literal label word ("phone").
+    """
+    if limit <= 0:
+        return []
+
+    patterns: list[str] = []
+    if _EMAIL_QUERY_RE.search(query):
+        patterns.append(_EMAIL_CONTENT_REGEX)
+    if _PHONE_QUERY_RE.search(query):
+        patterns.append(_PHONE_CONTENT_REGEX)
+    if _LINK_QUERY_RE.search(query):
+        patterns.append(_LINK_CONTENT_REGEX)
+
+    rows: list[dict[str, Any]] = []
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            if patterns:
+                combined_pattern = "|".join(f"(?:{p})" for p in patterns)
+                cur.execute(
+                    """
+                    SELECT
+                        c.id,
+                        c.document_id,
+                        d.filename,
+                        c.page_number,
+                        c.chunk_index,
+                        c.content
+                    FROM chunks c
+                    JOIN documents d ON d.id = c.document_id
+                    WHERE c.content ~* %(pattern)s::text
+                      AND (%(document_id)s::integer IS NULL OR c.document_id = %(document_id)s::integer)
+                    ORDER BY d.created_at DESC, c.page_number ASC, c.chunk_index ASC
+                    LIMIT %(limit)s::integer;
+                    """,
+                    {
+                        "pattern": combined_pattern,
+                        "document_id": document_id,
+                        "limit": int(limit),
+                    },
+                )
+                rows = cur.fetchall()
+
+            if not rows:
+                cur.execute(
+                    """
+                    SELECT
+                        c.id,
+                        c.document_id,
+                        d.filename,
+                        c.page_number,
+                        c.chunk_index,
+                        c.content
+                    FROM chunks c
+                    JOIN documents d ON d.id = c.document_id
+                    WHERE (%(document_id)s::integer IS NULL OR c.document_id = %(document_id)s::integer)
+                    ORDER BY d.created_at DESC, c.page_number ASC, c.chunk_index ASC
+                    LIMIT %(limit)s::integer;
+                    """,
+                    {
+                        "document_id": document_id,
+                        "limit": int(limit),
+                    },
+                )
+                rows = cur.fetchall()
+
+    return [_format_fallback_row(row) for row in rows]

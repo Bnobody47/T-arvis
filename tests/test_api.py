@@ -7,6 +7,7 @@ and no Ollama required).
 from __future__ import annotations
 
 import io
+import json
 import os
 import sys
 from pathlib import Path
@@ -460,7 +461,14 @@ def test_ollama_ai_mode_answer_fallback_and_no_match(
     monkeypatch.setattr(httpx, "post", _fake_post)
     resp = client.post(
         "/search",
-        json={"query": "how many days of annual leave", "use_ai": True},
+        json={
+            "query": "how many days of annual leave",
+            "use_ai": True,
+            "history": [
+                {"role": "user", "content": "Hi, checking HR policy."},
+                {"role": "assistant", "content": "Sure, ask about HR policy."},
+            ],
+        },
     )
     assert resp.status_code == 200
     data = resp.json()
@@ -471,23 +479,78 @@ def test_ollama_ai_mode_answer_fallback_and_no_match(
     assert len(data["results"]) == 1
     assert captured["url"].endswith("/api/chat")
     assert captured["json"]["model"] == config.OLLAMA_MODEL
+    roles = [m["role"] for m in captured["json"]["messages"]]
+    assert roles == ["system", "user", "assistant", "user"]
 
-    # 2. Zero-match query skips calling Ollama completely
+    # 2. When FTS finds 0 literal matches on a CV/header query in AI mode,
+    #    fallback retrieval pulls matching contact/opening excerpts (e.g. phone/email)
+    cv_pdf = _build_pdf_bytes(
+        [
+            "JANE DOE\nSoftware Engineer | Addis Ababa",
+            "Reach out anytime: +251 911223344 | jane.doe@example.com",
+        ]
+    )
+    cv_upload = client.post(
+        "/upload",
+        files={"file": ("Jane_CV.pdf", io.BytesIO(cv_pdf), "application/pdf")},
+    )
+    assert cv_upload.status_code == 201
+    cv_doc_id = cv_upload.json()["document"]["id"]
+
+    # Pure keyword mode stays strict (0 matches when literal word "phone" is absent)
+    kw_strict = client.post(
+        "/search",
+        json={"query": "what is the phone number", "document_id": cv_doc_id, "use_ai": False},
+    )
+    assert kw_strict.status_code == 200
+    assert kw_strict.json()["results"] == []
+
+    # AI mode uses regex fallback to grab page 2 containing "+251 911223344"
+    fb_resp = client.post(
+        "/search",
+        json={"query": "what is the phone number", "document_id": cv_doc_id, "use_ai": True},
+    )
+    assert fb_resp.status_code == 200
+    fb_data = fb_resp.json()
+    assert fb_data["mode"] == "ai"
+    assert fb_data["used_fallback_context"] is True
+    assert any("+251 911223344" in r["content"] for r in fb_data["results"])
+
+    # Email fallback also finds page 2
+    email_resp = client.post(
+        "/search",
+        json={"query": "what is the email", "document_id": cv_doc_id, "use_ai": True},
+    )
+    assert email_resp.status_code == 200
+    assert email_resp.json()["used_fallback_context"] is True
+    assert any("jane.doe@example.com" in r["content"] for r in email_resp.json()["results"])
+
+    # 3. With 0 uploaded documents, AI mode skips calling Ollama completely
+    db.reset_database()
+
     def _should_not_call(*_args, **_kwargs):
-        raise AssertionError("Ollama must not be called when FTS returns 0 passages")
+        raise AssertionError("Ollama must not be called when database has 0 documents")
 
     monkeypatch.setattr(httpx, "post", _should_not_call)
-    miss = client.post(
+    empty_ai = client.post(
         "/search",
-        json={"query": "zxqvbnm plokijuhy", "use_ai": True},
+        json={"query": "what is the phone number", "use_ai": True},
     )
-    assert miss.status_code == 200
-    miss_data = miss.json()
-    assert miss_data["mode"] == "ai"
-    assert miss_data["results"] == []
-    assert miss_data["answer"] == ai_service.NO_MATCH_ANSWER
+    assert empty_ai.status_code == 200
+    empty_data = empty_ai.json()
+    assert empty_data["mode"] == "ai"
+    assert empty_data["results"] == []
+    assert empty_data["used_fallback_context"] is False
+    assert empty_data["answer"] == ai_service.NO_MATCH_ANSWER
 
-    # 3. Ollama offline degrades gracefully: returns passages + actionable ai_error
+    # Re-upload a sample PDF for offline/404 fallback checks
+    re_up = client.post(
+        "/upload",
+        files={"file": ("HR_Policy.pdf", io.BytesIO(pdf_bytes), "application/pdf")},
+    )
+    assert re_up.status_code == 201
+
+    # 4. Ollama offline degrades gracefully: returns passages + actionable ai_error
     def _fake_connect_error(*_args, **_kwargs):
         raise httpx.ConnectError("connection refused")
 
@@ -503,7 +566,7 @@ def test_ollama_ai_mode_answer_fallback_and_no_match(
     assert "ollama pull" in offline_data["ai_error"]
     assert len(offline_data["results"]) == 1
 
-    # 4. Model missing (404) gives exact pull command
+    # 5. Model missing (404) gives exact pull command
     monkeypatch.setattr(
         httpx,
         "post",
@@ -517,14 +580,86 @@ def test_ollama_ai_mode_answer_fallback_and_no_match(
     assert missing.json()["answer"] is None
     assert f"ollama pull {config.OLLAMA_MODEL}" in missing.json()["ai_error"]
 
-    # 5. Keyword mode /ai/status reports disabled cleanly without network calls
+    # 6. Keyword mode /ai/status reports disabled cleanly without network calls
     status_resp = client.get("/ai/status")
     assert status_resp.status_code == 200
     assert status_resp.json()["enabled"] is False
     assert status_resp.json()["vector_search"] is False
 
-    # 6. ENABLE_VECTOR_SEARCH stays false by default in simple Ollama mode
+    # 7. ENABLE_VECTOR_SEARCH stays false by default in simple Ollama mode
     monkeypatch.setattr(config, "SEARCH_MODE", "ai")
     monkeypatch.setattr(config, "ENABLE_VECTOR_SEARCH", False)
     assert config.is_ai_mode() is True
     assert config.is_vector_search_enabled() is False
+
+
+def test_chat_stream_ndjson_events_and_speed_options(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pdf_bytes = _build_pdf_bytes(
+        ["Full-time employees receive 16 days of annual leave each calendar year."]
+    )
+    upload = client.post(
+        "/upload",
+        files={"file": ("HR_Policy.pdf", io.BytesIO(pdf_bytes), "application/pdf")},
+    )
+    assert upload.status_code == 201
+
+    captured: dict = {}
+
+    class _FakeStreamCtx:
+        def __init__(self, method: str, url: str, json: dict, timeout: float):
+            captured["url"] = url
+            captured["json"] = json
+            self.status_code = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def iter_lines(self):
+            yield json.dumps({"message": {"content": "Full-time staff get "}, "done": False})
+            yield json.dumps({"message": {"content": "16 days."}, "done": False})
+            yield json.dumps({"done": True})
+
+    monkeypatch.setattr(httpx, "stream", _FakeStreamCtx)
+
+    # AI streaming emits meta -> token -> token -> done
+    resp = client.post(
+        "/chat/stream",
+        json={"query": "how many days of annual leave", "use_ai": True},
+    )
+    assert resp.status_code == 200
+    assert resp.headers["content-type"].startswith("application/x-ndjson")
+    events = [json.loads(line) for line in resp.text.strip().splitlines()]
+    assert events[0]["type"] == "meta"
+    assert events[0]["mode"] == "ai"
+    assert len(events[0]["results"]) == 1
+    assert [e["text"] for e in events if e["type"] == "token"] == [
+        "Full-time staff get ",
+        "16 days.",
+    ]
+    assert events[-1]["type"] == "done"
+
+    # Confirm speed-tuning parameters are sent to Ollama
+    assert captured["json"]["stream"] is True
+    assert captured["json"]["keep_alive"] == config.OLLAMA_KEEP_ALIVE
+    assert captured["json"]["options"]["num_ctx"] == config.OLLAMA_NUM_CTX
+    assert captured["json"]["options"]["num_predict"] == config.OLLAMA_NUM_PREDICT
+
+    # Keyword streaming returns meta + done immediately without touching Ollama
+    def _must_not_stream(*_args, **_kwargs):
+        raise AssertionError("Ollama must not be called in keyword mode")
+
+    monkeypatch.setattr(httpx, "stream", _must_not_stream)
+    kw_resp = client.post(
+        "/chat/stream",
+        json={"query": "annual leave", "use_ai": False},
+    )
+    assert kw_resp.status_code == 200
+    kw_events = [json.loads(line) for line in kw_resp.text.strip().splitlines()]
+    assert [e["type"] for e in kw_events] == ["meta", "done"]
+    assert kw_events[0]["mode"] == "keyword"
+    assert len(kw_events[0]["results"]) == 1

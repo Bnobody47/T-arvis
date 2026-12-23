@@ -106,6 +106,12 @@ ENABLE_VECTOR_SEARCH: bool = _parse_bool("ENABLE_VECTOR_SEARCH", default=False)
 OLLAMA_BASE_URL: str = (os.getenv("OLLAMA_BASE_URL") or "http://localhost:11434").strip()
 OLLAMA_MODEL: str = (os.getenv("OLLAMA_MODEL") or "llama3.2:3b").strip()
 OLLAMA_TIMEOUT_SECONDS: float = _parse_positive_float("OLLAMA_TIMEOUT_SECONDS", 120.0)
+OLLAMA_KEEP_ALIVE: str = (os.getenv("OLLAMA_KEEP_ALIVE") or "30m").strip()
+# Smaller KV cache speeds up prefill and fits more layers on lower-VRAM GPUs.
+OLLAMA_NUM_CTX: int = _parse_positive_int("OLLAMA_NUM_CTX", 1536)
+OLLAMA_NUM_PREDICT: int = _parse_positive_int("OLLAMA_NUM_PREDICT", 220)
+# Keep AI prompt context compact so small local models (e.g. llama3.2:1b) stay accurate.
+AI_MAX_CONTEXT_PASSAGES: int = _parse_positive_int("AI_MAX_CONTEXT_PASSAGES", 2)
 EMBEDDING_MODEL: str | None = os.getenv("EMBEDDING_MODEL") or None
 EMBEDDING_DIM: int = _parse_positive_int("EMBEDDING_DIM", 768)
 OPENAI_API_KEY: str | None = os.getenv("OPENAI_API_KEY") or None
