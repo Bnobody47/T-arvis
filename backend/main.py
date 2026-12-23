@@ -15,6 +15,7 @@ from pydantic import BaseModel, Field
 import ai_service
 import config
 import db
+import fact_extractor
 from pdf_utils import (
     FileTooLargeError,
     PDFProcessingError,
@@ -278,12 +279,20 @@ def chat_stream(payload: SearchRequest) -> StreamingResponse:
     )
 
     def _event_stream() -> Iterator[str]:
+        direct_answer = (
+            fact_extractor.try_direct_contact_answer(cleaned_query, results)
+            if use_ai and results
+            else None
+        )
+        answer_source = "direct" if direct_answer is not None else ("ollama" if use_ai else "keyword")
+
         yield _ndjson_line(
             {
                 "type": "meta",
                 "mode": "ai" if use_ai else "keyword",
                 "query": cleaned_query,
                 "model": config.OLLAMA_MODEL if use_ai else None,
+                "answer_source": answer_source,
                 "used_fallback_context": used_fallback_context,
                 "results": results,
             }
@@ -295,6 +304,11 @@ def chat_stream(payload: SearchRequest) -> StreamingResponse:
 
         if not results:
             yield _ndjson_line({"type": "token", "text": ai_service.NO_MATCH_ANSWER})
+            yield _ndjson_line({"type": "done"})
+            return
+
+        if direct_answer is not None:
+            yield _ndjson_line({"type": "token", "text": direct_answer})
             yield _ndjson_line({"type": "done"})
             return
 

@@ -569,6 +569,7 @@ export default function HomePage() {
               ...msg,
               mode: metaMode,
               model: event.model || msg.model,
+              answerSource: event.answer_source || (metaMode === "ai" ? "ollama" : "keyword"),
               usedFallbackContext: Boolean(event.used_fallback_context),
               sources,
               content:
@@ -1018,9 +1019,12 @@ export default function HomePage() {
                     >
                       <div className="assistant-meta">
                         <span className="assistant-label">
-                          {msg.mode === "ai" && (msg.hasAiAnswer || msg.isStreaming)
-                            ? `T-arvis · Ollama${msg.model ? ` (${msg.model})` : ""}`
-                            : "T-arvis · Keyword Retrieval"}
+                          {msg.answerSource === "direct"
+                            ? "T-arvis · Direct Match"
+                            : msg.mode === "ai" &&
+                                (msg.hasAiAnswer || msg.isStreaming)
+                              ? `T-arvis · Ollama${msg.model ? ` (${msg.model})` : ""}`
+                              : "T-arvis · Keyword Retrieval"}
                         </span>
                         {!msg.isStreaming && msg.totalSec !== null && (
                           <span className="latency-pill">
@@ -1058,12 +1062,14 @@ export default function HomePage() {
                         </p>
                       )}
 
-                      {msg.hasAiAnswer && msg.usedFallbackContext && (
-                        <p className="assistant-note">
-                          No exact keywords matched — answered from contact or
-                          opening excerpts below.
-                        </p>
-                      )}
+                      {msg.hasAiAnswer &&
+                        msg.usedFallbackContext &&
+                        msg.answerSource !== "direct" && (
+                          <p className="assistant-note">
+                            No exact keywords matched — answered from contact or
+                            opening excerpts below.
+                          </p>
+                        )}
 
                       {sources.length > 0 && (
                         <div className="sources-block">

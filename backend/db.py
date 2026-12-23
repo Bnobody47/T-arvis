@@ -336,9 +336,9 @@ def search_chunks_keyword(
     return results
 
 
-_EMAIL_QUERY_RE = re.compile(r"\b(?:email|e-mail|mail|gmail)\b", re.IGNORECASE)
+_EMAIL_QUERY_RE = re.compile(r"\b(?:e-?mail|emial|mail|gmail)\b", re.IGNORECASE)
 _PHONE_QUERY_RE = re.compile(
-    r"\b(?:phone|number|tel|telephone|mobile|cell|call|whatsapp|contact)\b",
+    r"\b(?:phone|phoen|fone|number|numbers|num|tel|telephone|mobile|cell|call|whatsapp|contact)\b",
     re.IGNORECASE,
 )
 _LINK_QUERY_RE = re.compile(

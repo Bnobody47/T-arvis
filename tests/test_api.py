@@ -26,6 +26,7 @@ if str(BACKEND_DIR) not in sys.path:
 import ai_service  # noqa: E402
 import config  # noqa: E402
 import db  # noqa: E402
+import fact_extractor  # noqa: E402
 from main import app  # noqa: E402
 from pdf_utils import EMPTY_PDF_MESSAGE, chunk_text, extract_best_snippet  # noqa: E402
 
@@ -505,7 +506,7 @@ def test_ollama_ai_mode_answer_fallback_and_no_match(
     assert kw_strict.status_code == 200
     assert kw_strict.json()["results"] == []
 
-    # AI mode uses regex fallback to grab page 2 containing "+251 911223344"
+    # AI mode uses regex fallback + instant direct extractor for phone/email
     fb_resp = client.post(
         "/search",
         json={"query": "what is the phone number", "document_id": cv_doc_id, "use_ai": True},
@@ -513,7 +514,9 @@ def test_ollama_ai_mode_answer_fallback_and_no_match(
     assert fb_resp.status_code == 200
     fb_data = fb_resp.json()
     assert fb_data["mode"] == "ai"
+    assert fb_data["answer_source"] == "direct"
     assert fb_data["used_fallback_context"] is True
+    assert "The phone number is +251 911223344" in fb_data["answer"]
     assert any("+251 911223344" in r["content"] for r in fb_data["results"])
 
     # Email fallback also finds page 2
@@ -522,7 +525,9 @@ def test_ollama_ai_mode_answer_fallback_and_no_match(
         json={"query": "what is the email", "document_id": cv_doc_id, "use_ai": True},
     )
     assert email_resp.status_code == 200
+    assert email_resp.json()["answer_source"] == "direct"
     assert email_resp.json()["used_fallback_context"] is True
+    assert "The email address is jane.doe@example.com" in email_resp.json()["answer"]
     assert any("jane.doe@example.com" in r["content"] for r in email_resp.json()["results"])
 
     # 3. With 0 uploaded documents, AI mode skips calling Ollama completely
@@ -663,3 +668,74 @@ def test_chat_stream_ndjson_events_and_speed_options(
     assert [e["type"] for e in kw_events] == ["meta", "done"]
     assert kw_events[0]["mode"] == "keyword"
     assert len(kw_events[0]["results"]) == 1
+
+
+def test_fact_extractor_natural_answers_guards_and_history_filter() -> None:
+    cv_passages = [
+        {
+            "filename": "Sample_CV.pdf",
+            "page_number": 1,
+            "chunk_index": 0,
+            "content": (
+                "BEAMLAK ADANE FULL-STACK SOFTWARE DEVELOPER Addis Ababa, Ethiopia "
+                "| +251 940819290 | beamlakadaneb@gmail.com | LinkedIn "
+                "Experience 2024 – 2026. Updated 2026-12-23."
+            ),
+        }
+    ]
+    facts = fact_extractor.extract_contact_facts(cv_passages)
+    assert facts["name"] == "Beamlak Adane"
+    assert facts["phones"] == ["+251 940819290"]
+    assert facts["emails"] == ["beamlakadaneb@gmail.com"]
+
+    assert (
+        fact_extractor.try_direct_contact_answer("hwta is his email and phone number", cv_passages)
+        == "His email address is beamlakadaneb@gmail.com, and his phone number is +251 940819290 [Sample_CV.pdf, Page 1]."
+    )
+    assert (
+        fact_extractor.try_direct_contact_answer("what is his name?", cv_passages)
+        == "His name is Beamlak Adane [Sample_CV.pdf, Page 1]."
+    )
+    assert (
+        fact_extractor.try_direct_contact_answer("phone number and his email", cv_passages)
+        == "His phone number is +251 940819290, and his email address is beamlakadaneb@gmail.com [Sample_CV.pdf, Page 1]."
+    )
+    assert (
+        fact_extractor.try_direct_contact_answer("number", cv_passages)
+        == "The phone number is +251 940819290 [Sample_CV.pdf, Page 1]."
+    )
+    assert (
+        fact_extractor.try_direct_contact_answer("contact info", cv_passages)
+        == "The name is Beamlak Adane, the phone number is +251 940819290, and the email address is beamlakadaneb@gmail.com [Sample_CV.pdf, Page 1]."
+    )
+
+    # Mixed and non-contact queries must NOT trigger the direct contact shortcut
+    assert fact_extractor.get_pure_contact_fields("what is his name and projects?") == []
+    assert fact_extractor.get_pure_contact_fields("what is the policy number?") == []
+
+    # Non-person document header must NOT be mistaken for a person name
+    policy_passages = [
+        {
+            "filename": "HR_Policy.pdf",
+            "page_number": 1,
+            "chunk_index": 0,
+            "content": "Annual Leave Policy Overview Full-time employees receive 16 days.",
+        }
+    ]
+    assert fact_extractor.extract_contact_facts(policy_passages)["name"] is None
+
+    # Unhelpful 'not found' or refusal assistant turns are stripped from Ollama history
+    _url, body = ai_service._build_chat_request(
+        "what about his projects?",
+        cv_passages,
+        history=[
+            {"role": "user", "content": "email?"},
+            {"role": "assistant", "content": "The email address is not found in the provided PDF excerpts."},
+            {"role": "user", "content": "name?"},
+            {"role": "assistant", "content": "His name is Beamlak Adane."},
+        ],
+    )
+    assert [m["role"] for m in body["messages"]] == ["system", "user", "assistant", "user"]
+    assert body["messages"][2]["content"] == "His name is Beamlak Adane."
+    assert "Key contact facts detected" in body["messages"][-1]["content"]
+    assert "beamlakadaneb@gmail.com" in body["messages"][-1]["content"]

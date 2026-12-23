@@ -15,8 +15,10 @@ from __future__ import annotations
 from collections.abc import Iterator
 from typing import Any, Optional
 import json
+import re
 
 import config
+import fact_extractor
 
 NO_MATCH_ANSWER = (
     "I couldn't find any matching passages in your uploaded PDFs for that question. "
@@ -88,14 +90,31 @@ def check_ollama_status(timeout_seconds: float = 2.5) -> dict[str, Any]:
         }
 
 
+_UNHELPFUL_REPLY_RE = re.compile(
+    r"\b(?:not found|not present|not mentioned|no mention|do not contain|"
+    r"doesn't contain|cannot provide|can't provide|unable to provide)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_unhelpful_reply(role: str, content: str) -> bool:
+    """Drop prior 'not found' or refusal replies so small LLMs don't parrot them."""
+    if role != "assistant":
+        return False
+    return bool(_UNHELPFUL_REPLY_RE.search(content))
+
+
 def _build_context_prompt(query: str, passages: list[dict[str, Any]]) -> str:
     blocks = [
         f"[Source {idx} | {p['filename']}, Page {p['page_number']}]\n{p['content']}"
         for idx, p in enumerate(passages, start=1)
     ]
+    hints = fact_extractor.format_fact_hints_for_prompt(passages)
+    hint_section = f"\n\n{hints}" if hints else ""
     return (
         "PDF Excerpts:\n\n"
         + "\n\n---\n\n".join(blocks)
+        + hint_section
         + f"\n\nQuestion: {query}\n\n"
         "Direct answer:"
     )
@@ -113,14 +132,21 @@ def _build_chat_request(
     context_passages = passages[: config.AI_MAX_CONTEXT_PASSAGES]
     messages: list[dict[str, str]] = [{"role": "system", "content": SYSTEM_PROMPT}]
 
-    # Include a short slice of recent chat history for follow-up questions
-    # without bloating prefill latency on CPU / low-VRAM GPUs.
+    # Keep only the most recent helpful turn so prior "not found" replies never
+    # poison later turns and prefill stays fast on CPU / low-VRAM GPUs.
     if history:
-        for turn in history[-4:]:
+        filtered: list[dict[str, str]] = []
+        for turn in history:
             role = str(turn.get("role", "")).strip().lower()
             content = str(turn.get("content", "")).strip()
             if role in ("user", "assistant") and content:
-                messages.append({"role": role, "content": content[:240]})
+                if _is_unhelpful_reply(role, content):
+                    # Also drop the paired immediately preceding user message if present.
+                    if filtered and filtered[-1]["role"] == "user":
+                        filtered.pop()
+                    continue
+                filtered.append({"role": role, "content": content[:180]})
+        messages.extend(filtered[-2:])
 
     messages.append(
         {"role": "user", "content": _build_context_prompt(query, context_passages)}
@@ -279,10 +305,25 @@ def answer_with_ollama(
             "mode": "ai",
             "query": query,
             "model": config.OLLAMA_MODEL,
+            "answer_source": "direct",
             "answer": NO_MATCH_ANSWER,
             "ai_error": None,
             "used_fallback_context": False,
             "results": [],
+        }
+
+    # Instant, exact path for pure contact/identity queries (name, phone, email).
+    direct_answer = fact_extractor.try_direct_contact_answer(query, passages)
+    if direct_answer is not None:
+        return {
+            "mode": "ai",
+            "query": query,
+            "model": config.OLLAMA_MODEL,
+            "answer_source": "direct",
+            "answer": direct_answer,
+            "ai_error": None,
+            "used_fallback_context": used_fallback_context,
+            "results": passages,
         }
 
     try:
@@ -291,6 +332,7 @@ def answer_with_ollama(
             "mode": "ai",
             "query": query,
             "model": config.OLLAMA_MODEL,
+            "answer_source": "ollama",
             "answer": answer,
             "ai_error": None,
             "used_fallback_context": used_fallback_context,
@@ -302,6 +344,7 @@ def answer_with_ollama(
             "mode": "ai",
             "query": query,
             "model": config.OLLAMA_MODEL,
+            "answer_source": "error",
             "answer": None,
             "ai_error": str(exc),
             "used_fallback_context": used_fallback_context,
