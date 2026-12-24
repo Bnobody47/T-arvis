@@ -67,11 +67,19 @@ def init_db() -> None:
                     CREATE TABLE IF NOT EXISTS documents (
                         id SERIAL PRIMARY KEY,
                         filename TEXT NOT NULL,
+                        file_type TEXT NOT NULL DEFAULT 'pdf',
                         file_hash TEXT NOT NULL UNIQUE,
                         file_size INTEGER NOT NULL,
                         page_count INTEGER NOT NULL,
                         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
                     );
+                    """
+                )
+                # Safe idempotent migration for existing databases created before Word support.
+                cur.execute(
+                    """
+                    ALTER TABLE documents
+                    ADD COLUMN IF NOT EXISTS file_type TEXT NOT NULL DEFAULT 'pdf';
                     """
                 )
                 cur.execute(
@@ -98,6 +106,12 @@ def init_db() -> None:
                     """
                     CREATE INDEX IF NOT EXISTS idx_chunks_document_id
                     ON chunks (document_id);
+                    """
+                )
+                cur.execute(
+                    """
+                    CREATE INDEX IF NOT EXISTS idx_chunks_doc_page_idx
+                    ON chunks (document_id, page_number, chunk_index);
                     """
                 )
                 cur.execute(
@@ -141,6 +155,7 @@ def list_documents() -> list[dict[str, Any]]:
                 SELECT
                     d.id,
                     d.filename,
+                    d.file_type,
                     d.page_count,
                     d.file_size,
                     d.created_at,
@@ -162,6 +177,7 @@ def save_document_with_chunks(
     page_count: int,
     chunks: Sequence[dict[str, Any]],
     embeddings: Optional[Sequence[Sequence[float]]] = None,
+    file_type: str = "pdf",
 ) -> dict[str, Any]:
     """Atomically insert a document and all of its chunks in one transaction."""
     try:
@@ -170,12 +186,13 @@ def save_document_with_chunks(
                 with conn.cursor() as cur:
                     cur.execute(
                         """
-                        INSERT INTO documents (filename, file_hash, file_size, page_count)
-                        VALUES (%(filename)s, %(file_hash)s, %(file_size)s, %(page_count)s)
-                        RETURNING id, filename, file_hash, file_size, page_count, created_at;
+                        INSERT INTO documents (filename, file_type, file_hash, file_size, page_count)
+                        VALUES (%(filename)s, %(file_type)s, %(file_hash)s, %(file_size)s, %(page_count)s)
+                        RETURNING id, filename, file_type, file_hash, file_size, page_count, created_at;
                         """,
                         {
                             "filename": filename,
+                            "file_type": file_type,
                             "file_hash": file_hash,
                             "file_size": file_size,
                             "page_count": page_count,
@@ -263,23 +280,33 @@ def search_chunks_keyword(
     query: str,
     limit: int = config.SEARCH_TOP_K,
     document_id: Optional[int] = None,
+    *,
+    filter_weak_matches: bool = False,
 ) -> list[dict[str, Any]]:
-    """Run OR-based, stemmed PostgreSQL FTS over chunks and return ranked highlights."""
+    """Run OR-based, stemmed PostgreSQL FTS ranked by matched term coverage + proximity.
+
+    When `filter_weak_matches=True` (used in multi-doc AI/RAG mode), weak 1-term
+    accidental overlaps from unrelated documents are dropped whenever stronger
+    multi-term matches exist so answers stay strictly grounded in the right doc.
+    """
     cleaned_query = (query or "").strip()
     if not cleaned_query or limit <= 0:
         return []
 
     sql = """
         WITH parsed_query AS (
-            SELECT NULLIF(
-                replace(plainto_tsquery('english', %(query)s::text)::text, ' & ', ' | '),
-                ''
-            )::tsquery AS tsq
+            SELECT
+                plainto_tsquery('english', %(query)s::text) AS tsq_and,
+                NULLIF(
+                    replace(plainto_tsquery('english', %(query)s::text)::text, ' & ', ' | '),
+                    ''
+                )::tsquery AS tsq
         )
         SELECT
             c.id,
             c.document_id,
             d.filename,
+            d.file_type,
             c.page_number,
             c.chunk_index,
             c.content,
@@ -289,14 +316,19 @@ def search_chunks_keyword(
                 pq.tsq,
                 'StartSel=[[HL]], StopSel=[[/HL]], HighlightAll=true'
             ) AS highlighted_content,
-            ts_rank_cd(c.search_vector, pq.tsq, 1) AS score
+            ts_rank_cd(c.search_vector, pq.tsq, 1) AS score,
+            (
+                SELECT COUNT(*)::integer
+                FROM unnest(string_to_array(pq.tsq_and::text, ' & ')) AS tok
+                WHERE tok <> '' AND c.search_vector @@ tok::tsquery
+            ) AS matched_terms
         FROM chunks c
         JOIN documents d ON d.id = c.document_id
         CROSS JOIN parsed_query pq
         WHERE pq.tsq IS NOT NULL
           AND c.search_vector @@ pq.tsq
           AND (%(document_id)s::integer IS NULL OR c.document_id = %(document_id)s::integer)
-        ORDER BY score DESC, d.filename ASC, c.page_number ASC, c.chunk_index ASC
+        ORDER BY matched_terms DESC, score DESC, d.filename ASC, c.page_number ASC, c.chunk_index ASC
         LIMIT %(limit)s::integer;
     """
 
@@ -324,15 +356,37 @@ def search_chunks_keyword(
                 "chunk_id": int(row["id"]),
                 "document_id": int(row["document_id"]),
                 "filename": row["filename"],
+                "file_type": row["file_type"],
                 "page_number": int(row["page_number"]),
                 "chunk_index": int(row["chunk_index"]),
                 "content": row["content"],
                 "highlighted_content": highlighted,
                 "snippet": snippet,
                 "is_truncated": is_truncated,
+                "matched_terms": int(row["matched_terms"]),
                 "score": float(row["score"]),
             }
         )
+
+    if filter_weak_matches and len(results) > 1:
+        best_hits = results[0]["matched_terms"]
+        best_score = results[0]["score"]
+        if best_hits >= 2:
+            min_hits = max(2, best_hits - 1)
+            top_doc_id = results[0]["document_id"]
+            filtered = [
+                item
+                for item in results
+                if item["matched_terms"] >= min_hits
+                and (
+                    item["document_id"] == top_doc_id
+                    or item["matched_terms"] == best_hits
+                    or item["score"] >= best_score * 0.35
+                )
+            ]
+            if filtered:
+                results = filtered
+
     return results
 
 
@@ -359,12 +413,14 @@ def _format_fallback_row(row: dict[str, Any], max_chars: int = 380) -> dict[str,
         "chunk_id": int(row["id"]),
         "document_id": int(row["document_id"]),
         "filename": row["filename"],
+        "file_type": row.get("file_type", "pdf"),
         "page_number": int(row["page_number"]),
         "chunk_index": int(row["chunk_index"]),
         "content": content,
         "highlighted_content": content,
         "snippet": snippet,
         "is_truncated": is_truncated,
+        "matched_terms": 0,
         "score": 0.0,
     }
 
@@ -402,6 +458,7 @@ def get_ai_fallback_chunks(
                         c.id,
                         c.document_id,
                         d.filename,
+                        d.file_type,
                         c.page_number,
                         c.chunk_index,
                         c.content
@@ -427,6 +484,7 @@ def get_ai_fallback_chunks(
                         c.id,
                         c.document_id,
                         d.filename,
+                        d.file_type,
                         c.page_number,
                         c.chunk_index,
                         c.content

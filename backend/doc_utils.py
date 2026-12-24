@@ -1,0 +1,531 @@
+"""Unified document validation, extraction, and chunking for PDF and Word files.
+
+Supports:
+- .pdf  -> PyMuPDF (fitz), page-by-page extraction
+- .docx -> Pure stdlib zipfile + XML OOXML parser (exact paragraph & table order,
+           explicit/rendered page breaks, logical pagination fallback, zip-bomb guard)
+- .doc  -> Legacy OLE2 binary Word via Microsoft Word COM (Windows) or LibreOffice
+           if installed; otherwise returns a clear 422 guidance message.
+"""
+
+from __future__ import annotations
+
+import io
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import xml.etree.ElementTree as ET
+import zipfile
+from pathlib import Path
+from typing import Final
+
+from config import CHUNK_OVERLAP, CHUNK_SIZE, MAX_FILE_SIZE_BYTES
+from pdf_utils import (
+    EmptyPDFTextError,
+    FileTooLargeError,
+    InvalidPDFError,
+    PDFProcessingError,
+    chunk_text,
+    compute_sha256,
+    extract_and_chunk_pdf,
+    normalize_page_text,
+    sanitize_filename,
+)
+
+SUPPORTED_EXTENSIONS: Final[tuple[str, ...]] = (".pdf", ".docx", ".doc")
+PDF_MAGIC_BYTES: Final[bytes] = b"%PDF-"
+ZIP_MAGIC_BYTES: Final[tuple[bytes, ...]] = (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08")
+OLE2_MAGIC_BYTES: Final[bytes] = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
+
+MAX_DOCX_UNCOMPRESSED_BYTES: Final[int] = 100 * 1024 * 1024  # 100 MB zip-bomb guard
+MAX_DOCX_ENTRY_COUNT: Final[int] = 2000
+LOGICAL_PAGE_CHARS: Final[int] = 2800
+
+EMPTY_WORD_MESSAGE: Final[str] = (
+    "No selectable text found in this Word document."
+)
+LEGACY_DOC_UNAVAILABLE_MESSAGE: Final[str] = (
+    "Legacy .doc conversion requires Microsoft Word or LibreOffice on this machine. "
+    "Please save the file as .docx or .pdf and upload again."
+)
+
+# WordprocessingML XML namespace
+_W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+_W = f"{{{_W_NS}}}"
+_W_BODY = f"{_W}body"
+_W_P = f"{_W}p"
+_W_TBL = f"{_W}tbl"
+_W_TR = f"{_W}tr"
+_W_TC = f"{_W}tc"
+_W_T = f"{_W}t"
+_W_TAB = f"{_W}tab"
+_W_BR = f"{_W}br"
+_W_CR = f"{_W}cr"
+_W_TYPE = f"{_W}type"
+_W_LAST_PAGE_BREAK = f"{_W}lastRenderedPageBreak"
+_W_NUMPR = f"{_W}numPr"
+_W_PPR = f"{_W}pPr"
+
+_SAFE_DOC_FILENAME_STOP_WORDS: Final[frozenset[str]] = frozenset(
+    {
+        "what",
+        "whats",
+        "when",
+        "where",
+        "which",
+        "whom",
+        "from",
+        "about",
+        "with",
+        "does",
+        "this",
+        "that",
+        "these",
+        "those",
+        "have",
+        "info",
+        "information",
+        "details",
+        "file",
+        "document",
+        "docs",
+        "docx",
+        "page",
+        "pages",
+        "tell",
+        "show",
+        "give",
+        "find",
+        "list",
+        "please",
+        "there",
+        "their",
+        "your",
+        "they",
+        "them",
+        "read",
+        "check",
+        "search",
+        "look",
+        "said",
+        "says",
+        "say",
+    }
+)
+
+
+class EmptyDocumentTextError(PDFProcessingError):
+    def __init__(self, detail: str = EMPTY_WORD_MESSAGE) -> None:
+        super().__init__(detail, status_code=422)
+
+
+def validate_document_extension(filename: str | None) -> tuple[str, str]:
+    """Ensure filename ends with .pdf, .docx, or .doc and return (safe_name, file_type)."""
+    safe_name = sanitize_filename(filename)
+    if not safe_name:
+        raise InvalidPDFError("Missing filename. Supported formats: PDF, DOCX, DOC.")
+
+    lower = safe_name.lower()
+    for ext in SUPPORTED_EXTENSIONS:
+        if lower.endswith(ext):
+            return safe_name, ext.lstrip(".")
+
+    raise InvalidPDFError(
+        "Unsupported file type. Please upload a PDF (.pdf) or Word document (.docx, .doc)."
+    )
+
+
+def validate_document_bytes(
+    filename: str | None,
+    file_bytes: bytes,
+    max_size_bytes: int = MAX_FILE_SIZE_BYTES,
+) -> tuple[str, str]:
+    """Validate extension, size, non-emptiness, and format magic bytes."""
+    safe_name, file_type = validate_document_extension(filename)
+
+    if len(file_bytes) > max_size_bytes:
+        max_mb = max(1, max_size_bytes // (1024 * 1024))
+        raise FileTooLargeError(max_mb)
+
+    if not file_bytes:
+        raise InvalidPDFError("The uploaded file is empty.")
+
+    if file_type == "pdf":
+        if not file_bytes.startswith(PDF_MAGIC_BYTES):
+            raise InvalidPDFError(
+                "Invalid PDF file. The file contents do not start with a valid %PDF- header."
+            )
+    elif file_type == "docx":
+        if file_bytes.startswith(OLE2_MAGIC_BYTES):
+            raise InvalidPDFError(
+                "Encrypted or password-protected Word documents are not supported."
+            )
+        if not any(file_bytes.startswith(sig) for sig in ZIP_MAGIC_BYTES):
+            raise InvalidPDFError(
+                "Invalid .docx file. The file is not a valid Word OOXML archive."
+            )
+    elif file_type == "doc":
+        if not file_bytes.startswith(OLE2_MAGIC_BYTES):
+            raise InvalidPDFError(
+                "Invalid .doc file. The file does not match the legacy Word (.doc) format."
+            )
+
+    return safe_name, file_type
+
+
+def _extract_paragraph_segments(p_elem: ET.Element) -> list[tuple[str, str]]:
+    """Extract ordered ('text', str) and ('page_break', '') segments from a <w:p>."""
+    segments: list[tuple[str, str]] = []
+    buf: list[str] = []
+
+    p_pr = p_elem.find(_W_PPR)
+    if p_pr is not None and p_pr.find(_W_NUMPR) is not None:
+        buf.append("• ")
+
+    def _flush_buf() -> None:
+        if buf:
+            segments.append(("text", "".join(buf)))
+            buf.clear()
+
+    for node in p_elem.iter():
+        tag = node.tag
+        if tag == _W_T and node.text:
+            buf.append(node.text)
+        elif tag == _W_TAB:
+            buf.append("\t")
+        elif tag == _W_CR:
+            buf.append("\n")
+        elif tag == _W_BR:
+            if node.attrib.get(_W_TYPE) == "page":
+                _flush_buf()
+                segments.append(("page_break", ""))
+            else:
+                buf.append("\n")
+        elif tag == _W_LAST_PAGE_BREAK:
+            _flush_buf()
+            segments.append(("page_break", ""))
+
+    _flush_buf()
+    return segments
+
+
+def _extract_table_text(tbl_elem: ET.Element) -> str:
+    """Flatten a Word <w:tbl> into readable pipe-delimited rows."""
+    rows: list[str] = []
+    for tr in tbl_elem.findall(_W_TR):
+        cells: list[str] = []
+        for tc in tr.findall(_W_TC):
+            cell_parts: list[str] = []
+            for p in tc.findall(_W_P):
+                segs = _extract_paragraph_segments(p)
+                text = "".join(val for kind, val in segs if kind == "text").strip()
+                if text:
+                    cell_parts.append(re.sub(r"\s+", " ", text))
+            cell_text = " ".join(cell_parts).strip()
+            cells.append(cell_text)
+        if any(cells):
+            rows.append(" | ".join(cells))
+    return "\n".join(rows).strip()
+
+
+def _paginate_logical_blocks(blocks: list[str], target_chars: int = LOGICAL_PAGE_CHARS) -> list[str]:
+    """Group paragraphs into logical pages when a .docx lacks page-break markers."""
+    pages: list[str] = []
+    current: list[str] = []
+    current_len = 0
+
+    for block in blocks:
+        block_len = len(block)
+        if current and current_len + block_len + 2 > target_chars:
+            pages.append("\n\n".join(current))
+            current = [block]
+            current_len = block_len
+        else:
+            current.append(block)
+            current_len += block_len + (2 if len(current) > 1 else 0)
+
+    if current:
+        pages.append("\n\n".join(current))
+    return pages
+
+
+def extract_and_chunk_docx(
+    file_bytes: bytes,
+    chunk_size: int = CHUNK_SIZE,
+    chunk_overlap: int = CHUNK_OVERLAP,
+) -> tuple[int, list[dict[str, int | str]]]:
+    """Extract paragraphs and tables from a .docx archive in exact reading order."""
+    try:
+        zf = zipfile.ZipFile(io.BytesIO(file_bytes))
+    except Exception as exc:
+        raise InvalidPDFError("Unable to open .docx file. It may be corrupted.") from exc
+
+    with zf:
+        infos = zf.infolist()
+        if len(infos) > MAX_DOCX_ENTRY_COUNT:
+            raise InvalidPDFError("Invalid .docx file: archive contains too many entries.")
+        total_uncompressed = sum(info.file_size for info in infos)
+        if total_uncompressed > MAX_DOCX_UNCOMPRESSED_BYTES:
+            raise InvalidPDFError("Invalid .docx file: uncompressed content exceeds safety limit.")
+
+        if "word/document.xml" not in zf.namelist():
+            raise InvalidPDFError(
+                "Invalid .docx file: missing word/document.xml inside archive."
+            )
+
+        try:
+            xml_bytes = zf.read("word/document.xml")
+            root = ET.fromstring(xml_bytes)
+        except Exception as exc:
+            raise InvalidPDFError("Failed to parse Word XML content.") from exc
+
+    body = root.find(_W_BODY)
+    if body is None:
+        raise EmptyDocumentTextError()
+
+    pages_blocks: list[list[str]] = [[]]
+    saw_page_break = False
+
+    def _push_block(block_text: str) -> None:
+        cleaned = block_text.strip()
+        if cleaned:
+            pages_blocks[-1].append(cleaned)
+
+    def _new_page() -> None:
+        nonlocal saw_page_break
+        saw_page_break = True
+        if pages_blocks[-1]:
+            pages_blocks.append([])
+
+    for child in list(body):
+        if child.tag == _W_P:
+            segments = _extract_paragraph_segments(child)
+            pending: list[str] = []
+            for kind, val in segments:
+                if kind == "page_break":
+                    if pending:
+                        _push_block("".join(pending))
+                        pending.clear()
+                    _new_page()
+                else:
+                    pending.append(val)
+            if pending:
+                _push_block("".join(pending))
+        elif child.tag == _W_TBL:
+            tbl_text = _extract_table_text(child)
+            if tbl_text:
+                _push_block(tbl_text)
+
+    if not saw_page_break:
+        all_blocks = pages_blocks[0]
+        raw_pages = _paginate_logical_blocks(all_blocks)
+    else:
+        raw_pages = ["\n\n".join(blocks) for blocks in pages_blocks if blocks]
+
+    page_count = max(1, len(raw_pages)) if raw_pages else 0
+    chunks: list[dict[str, int | str]] = []
+
+    for page_number, raw_page in enumerate(raw_pages, start=1):
+        normalized = normalize_page_text(raw_page)
+        if not normalized:
+            continue
+        for chunk_index, content in enumerate(
+            chunk_text(normalized, chunk_size=chunk_size, chunk_overlap=chunk_overlap)
+        ):
+            chunks.append(
+                {
+                    "page_number": page_number,
+                    "chunk_index": chunk_index,
+                    "content": content,
+                }
+            )
+
+    if not chunks:
+        raise EmptyDocumentTextError()
+
+    return page_count, chunks
+
+
+def _convert_doc_with_word_com(doc_path: Path, docx_path: Path) -> bool:
+    """Attempt legacy .doc -> .docx conversion using Microsoft Word COM (Windows)."""
+    if os.name != "nt":
+        return False
+    try:
+        import pythoncom
+        import win32com.client
+    except ImportError:
+        return False
+
+    word = None
+    document = None
+    pythoncom.CoInitialize()
+    try:
+        word = win32com.client.DispatchEx("Word.Application")
+        word.Visible = False
+        word.DisplayAlerts = 0
+        document = word.Documents.Open(str(doc_path), ReadOnly=True)
+        # 16 = wdFormatXMLDocument (.docx)
+        document.SaveAs2(str(docx_path), FileFormat=16)
+        return docx_path.exists() and docx_path.stat().st_size > 0
+    except Exception:
+        return False
+    finally:
+        if document is not None:
+            try:
+                document.Close(False)
+            except Exception:
+                pass
+        if word is not None:
+            try:
+                word.Quit()
+            except Exception:
+                pass
+        pythoncom.CoUninitialize()
+
+
+def _convert_doc_with_libreoffice(doc_path: Path, out_dir: Path) -> Path | None:
+    """Attempt legacy .doc -> .docx conversion using LibreOffice if available."""
+    soffice = shutil.which("soffice") or shutil.which("libreoffice")
+    if not soffice:
+        return None
+    try:
+        subprocess.run(
+            [
+                soffice,
+                "--headless",
+                "--convert-to",
+                "docx",
+                "--outdir",
+                str(out_dir),
+                str(doc_path),
+            ],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=60,
+        )
+        converted = out_dir / (doc_path.stem + ".docx")
+        if converted.exists() and converted.stat().st_size > 0:
+            return converted
+    except Exception:
+        return None
+    return None
+
+
+def extract_and_chunk_doc(
+    file_bytes: bytes,
+    chunk_size: int = CHUNK_SIZE,
+    chunk_overlap: int = CHUNK_OVERLAP,
+) -> tuple[int, list[dict[str, int | str]]]:
+    """Convert a legacy .doc file to .docx (Word COM or LibreOffice) and extract it."""
+    with tempfile.TemporaryDirectory(prefix="tarvis_doc_") as tmpdir:
+        tmp_path = Path(tmpdir)
+        doc_path = tmp_path / "input.doc"
+        docx_path = tmp_path / "input.docx"
+        doc_path.write_bytes(file_bytes)
+
+        converted = _convert_doc_with_word_com(doc_path, docx_path)
+        if converted:
+            return extract_and_chunk_docx(
+                docx_path.read_bytes(),
+                chunk_size=chunk_size,
+                chunk_overlap=chunk_overlap,
+            )
+
+        lo_path = _convert_doc_with_libreoffice(doc_path, tmp_path)
+        if lo_path is not None:
+            return extract_and_chunk_docx(
+                lo_path.read_bytes(),
+                chunk_size=chunk_size,
+                chunk_overlap=chunk_overlap,
+            )
+
+    raise EmptyDocumentTextError(LEGACY_DOC_UNAVAILABLE_MESSAGE)
+
+
+def extract_and_chunk_document(
+    file_bytes: bytes,
+    file_type: str,
+    chunk_size: int = CHUNK_SIZE,
+    chunk_overlap: int = CHUNK_OVERLAP,
+) -> tuple[int, list[dict[str, int | str]]]:
+    """Dispatch extraction by validated document type ('pdf', 'docx', 'doc')."""
+    kind = file_type.lower().lstrip(".")
+    if kind == "pdf":
+        return extract_and_chunk_pdf(
+            file_bytes, chunk_size=chunk_size, chunk_overlap=chunk_overlap
+        )
+    if kind == "docx":
+        return extract_and_chunk_docx(
+            file_bytes, chunk_size=chunk_size, chunk_overlap=chunk_overlap
+        )
+    if kind == "doc":
+        return extract_and_chunk_doc(
+            file_bytes, chunk_size=chunk_size, chunk_overlap=chunk_overlap
+        )
+    raise InvalidPDFError(f"Unsupported document type: {file_type!r}.")
+
+
+def _light_stem(token: str) -> str:
+    if len(token) > 4 and token.endswith("s") and not token.endswith("ss"):
+        return token[:-1]
+    return token
+
+
+def infer_document_id_from_query(
+    query: str,
+    documents: list[dict],
+) -> int | None:
+    """Detect when a query explicitly names one uploaded document (e.g., 'workers doc').
+
+    Returns that document's ID only when the filename stem uniquely matches
+    exactly one document in the knowledge base.
+    """
+    if not query or len(documents) < 2:
+        return None
+
+    query_tokens = {
+        _light_stem(tok.lower())
+        for tok in re.findall(r"[a-zA-Z0-9]{4,}", query)
+        if tok.lower() not in _SAFE_DOC_FILENAME_STOP_WORDS
+    }
+    if not query_tokens:
+        return None
+
+    matched_ids: list[int] = []
+    for doc in documents:
+        stem = Path(str(doc.get("filename") or "")).stem
+        stem_tokens = {
+            _light_stem(tok.lower())
+            for tok in re.findall(r"[a-zA-Z0-9]{4,}", stem)
+            if tok.lower() not in _SAFE_DOC_FILENAME_STOP_WORDS
+        }
+        if stem_tokens and (query_tokens & stem_tokens):
+            matched_ids.append(int(doc["id"]))
+
+    if len(matched_ids) == 1:
+        return matched_ids[0]
+    return None
+
+
+__all__ = [
+    "EMPTY_PDF_MESSAGE",
+    "EMPTY_WORD_MESSAGE",
+    "LEGACY_DOC_UNAVAILABLE_MESSAGE",
+    "SUPPORTED_EXTENSIONS",
+    "EmptyDocumentTextError",
+    "EmptyPDFTextError",
+    "FileTooLargeError",
+    "InvalidPDFError",
+    "PDFProcessingError",
+    "compute_sha256",
+    "extract_and_chunk_doc",
+    "extract_and_chunk_document",
+    "extract_and_chunk_docx",
+    "extract_and_chunk_pdf",
+    "infer_document_id_from_query",
+    "validate_document_bytes",
+    "validate_document_extension",
+]

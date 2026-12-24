@@ -16,13 +16,14 @@ import ai_service
 import config
 import db
 import fact_extractor
-from pdf_utils import (
+from doc_utils import (
     FileTooLargeError,
     PDFProcessingError,
     compute_sha256,
-    extract_and_chunk_pdf,
-    validate_pdf_bytes,
-    validate_pdf_extension,
+    extract_and_chunk_document,
+    infer_document_id_from_query,
+    validate_document_bytes,
+    validate_document_extension,
 )
 
 UPLOAD_READ_CHUNK_BYTES = 1024 * 1024  # 1 MB
@@ -134,13 +135,13 @@ def remove_document(document_id: int) -> dict[str, Any]:
 
 
 @app.post("/upload", status_code=status.HTTP_201_CREATED)
-async def upload_pdf(file: UploadFile = File(...)) -> dict[str, Any]:
-    """Validate, deduplicate, extract page-by-page, chunk, and store a PDF."""
+async def upload_document(file: UploadFile = File(...)) -> dict[str, Any]:
+    """Validate, deduplicate, extract page-by-page, chunk, and store PDF or Word docs."""
     try:
-        # Reject non-.pdf filenames before reading the body.
-        validate_pdf_extension(file.filename)
+        # Reject unsupported extensions before reading the body.
+        validate_document_extension(file.filename)
         file_bytes = await _read_upload_with_limit(file, config.MAX_FILE_SIZE_BYTES)
-        safe_filename = validate_pdf_bytes(
+        safe_filename, file_type = validate_document_bytes(
             file.filename,
             file_bytes,
             max_size_bytes=config.MAX_FILE_SIZE_BYTES,
@@ -154,12 +155,13 @@ async def upload_pdf(file: UploadFile = File(...)) -> dict[str, Any]:
     if db.document_exists_by_hash(file_hash):
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail="This PDF has already been uploaded.",
+            detail="This document has already been uploaded.",
         )
 
     try:
-        page_count, chunks = extract_and_chunk_pdf(
+        page_count, chunks = extract_and_chunk_document(
             file_bytes,
+            file_type=file_type,
             chunk_size=config.CHUNK_SIZE,
             chunk_overlap=config.CHUNK_OVERLAP,
         )
@@ -175,6 +177,7 @@ async def upload_pdf(file: UploadFile = File(...)) -> dict[str, Any]:
     try:
         document = db.save_document_with_chunks(
             filename=safe_filename,
+            file_type=file_type,
             file_hash=file_hash,
             file_size=len(file_bytes),
             page_count=page_count,
@@ -184,7 +187,7 @@ async def upload_pdf(file: UploadFile = File(...)) -> dict[str, Any]:
     except db.DuplicateDocumentError as exc:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail="This PDF has already been uploaded.",
+            detail="This document has already been uploaded.",
         ) from exc
 
     return {
@@ -192,6 +195,54 @@ async def upload_pdf(file: UploadFile = File(...)) -> dict[str, Any]:
         "document": document,
         "chunks_created": document["chunk_count"],
     }
+
+
+def _retrieve_passages(
+    cleaned_query: str,
+    top_k: int,
+    requested_document_id: Optional[int],
+    *,
+    use_ai: bool,
+) -> tuple[list[dict[str, Any]], bool, Optional[int]]:
+    """Retrieve accurately scoped knowledge-base passages across PDF and Word docs."""
+    scoped_doc_id = requested_document_id
+    auto_scoped = False
+
+    # If the user explicitly names one document (e.g., "in the workers doc"),
+    # scope retrieval to that document first.
+    if scoped_doc_id is None:
+        inferred_id = infer_document_id_from_query(cleaned_query, db.list_documents())
+        if inferred_id is not None:
+            scoped_doc_id = inferred_id
+            auto_scoped = True
+
+    results = db.search_chunks_keyword(
+        query=cleaned_query,
+        limit=top_k,
+        document_id=scoped_doc_id,
+        filter_weak_matches=use_ai,
+    )
+
+    # Fall back to all documents only if auto-scoping returned zero hits.
+    if not results and auto_scoped:
+        scoped_doc_id = None
+        results = db.search_chunks_keyword(
+            query=cleaned_query,
+            limit=top_k,
+            document_id=None,
+            filter_weak_matches=use_ai,
+        )
+
+    used_fallback_context = False
+    if use_ai and not results:
+        results = db.get_ai_fallback_chunks(
+            query=cleaned_query,
+            limit=config.AI_MAX_CONTEXT_PASSAGES,
+            document_id=scoped_doc_id,
+        )
+        used_fallback_context = bool(results)
+
+    return results, used_fallback_context, scoped_doc_id
 
 
 @app.post("/search")
@@ -205,23 +256,15 @@ def search(payload: SearchRequest) -> dict[str, Any]:
         )
 
     top_k = payload.limit if payload.limit is not None else config.SEARCH_TOP_K
-
-    results = db.search_chunks_keyword(
-        query=cleaned_query,
-        limit=top_k,
-        document_id=payload.document_id,
+    use_ai = payload.use_ai if payload.use_ai is not None else config.is_ai_mode()
+    results, used_fallback_context, _scoped_doc_id = _retrieve_passages(
+        cleaned_query=cleaned_query,
+        top_k=top_k,
+        requested_document_id=payload.document_id,
+        use_ai=use_ai,
     )
 
-    use_ai = payload.use_ai if payload.use_ai is not None else config.is_ai_mode()
     if use_ai:
-        used_fallback_context = False
-        if not results:
-            results = db.get_ai_fallback_chunks(
-                query=cleaned_query,
-                limit=config.AI_MAX_CONTEXT_PASSAGES,
-                document_id=payload.document_id,
-            )
-            used_fallback_context = bool(results)
         history_dicts = (
             [msg.model_dump() for msg in payload.history]
             if payload.history
@@ -256,21 +299,13 @@ def chat_stream(payload: SearchRequest) -> StreamingResponse:
         )
 
     top_k = payload.limit if payload.limit is not None else config.SEARCH_TOP_K
-    results = db.search_chunks_keyword(
-        query=cleaned_query,
-        limit=top_k,
-        document_id=payload.document_id,
-    )
-
     use_ai = payload.use_ai if payload.use_ai is not None else config.is_ai_mode()
-    used_fallback_context = False
-    if use_ai and not results:
-        results = db.get_ai_fallback_chunks(
-            query=cleaned_query,
-            limit=config.AI_MAX_CONTEXT_PASSAGES,
-            document_id=payload.document_id,
-        )
-        used_fallback_context = bool(results)
+    results, used_fallback_context, _scoped_doc_id = _retrieve_passages(
+        cleaned_query=cleaned_query,
+        top_k=top_k,
+        requested_document_id=payload.document_id,
+        use_ai=use_ai,
+    )
 
     history_dicts = (
         [msg.model_dump() for msg in payload.history]

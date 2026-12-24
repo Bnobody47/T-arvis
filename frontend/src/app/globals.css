@@ -397,6 +397,78 @@ textarea {
   transform: translateY(-1px);
 }
 
+.doc-item.is-selected {
+  border-color: var(--accent-hover);
+  background: rgba(99, 102, 241, 0.12);
+  box-shadow: 0 0 0 1px rgba(129, 140, 248, 0.25);
+}
+
+.doc-icon.is-word {
+  background: rgba(34, 211, 238, 0.14);
+  color: #67e8f9;
+  border-color: rgba(103, 232, 249, 0.3);
+}
+
+.doc-meta-btn {
+  min-width: 0;
+  flex: 1;
+  background: none;
+  border: none;
+  padding: 0;
+  text-align: left;
+  cursor: pointer;
+  color: inherit;
+}
+
+.doc-meta-btn:focus-visible {
+  outline: 2px solid var(--accent-hover);
+  outline-offset: 2px;
+  border-radius: 6px;
+}
+
+.type-chip {
+  display: inline-block;
+  padding: 0 5px;
+  border-radius: 4px;
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  background: rgba(244, 63, 94, 0.16);
+  color: #fda4af;
+  border: 1px solid rgba(251, 113, 133, 0.3);
+  vertical-align: 1px;
+}
+
+.type-chip.is-word {
+  background: rgba(34, 211, 238, 0.14);
+  color: #67e8f9;
+  border-color: rgba(103, 232, 249, 0.3);
+}
+
+.scope-select {
+  height: 30px;
+  max-width: 220px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: rgba(8, 12, 20, 0.85);
+  color: var(--text-body);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  outline: none;
+}
+
+.scope-select:focus {
+  border-color: var(--accent-hover);
+  box-shadow: 0 0 0 3px rgba(99, 102, 241, 0.2);
+}
+
+.scope-select option {
+  background: #111827;
+  color: #f1f5f9;
+}
+
 .doc-item-row {
   display: flex;
   align-items: flex-start;

@@ -10,6 +10,7 @@ import io
 import json
 import os
 import sys
+import zipfile
 from pathlib import Path
 
 import fitz  # PyMuPDF
@@ -205,7 +206,7 @@ def test_upload_validation_and_deduplication(client: TestClient) -> None:
         files={"file": ("HR_Policy_copy.pdf", io.BytesIO(pdf_bytes), "application/pdf")},
     )
     assert dup.status_code == 409
-    assert dup.json()["detail"] == "This PDF has already been uploaded."
+    assert dup.json()["detail"] == "This document has already been uploaded."
 
     # 7. GET /documents lists uploaded file
     docs_resp = client.get("/documents")
@@ -739,3 +740,174 @@ def test_fact_extractor_natural_answers_guards_and_history_filter() -> None:
     assert body["messages"][2]["content"] == "His name is Beamlak Adane."
     assert "Key contact facts detected" in body["messages"][-1]["content"]
     assert "beamlakadaneb@gmail.com" in body["messages"][-1]["content"]
+
+
+def _build_docx_bytes(
+    body_xml: str,
+) -> bytes:
+    """Create a minimal valid OOXML .docx archive containing the supplied <w:body> XML."""
+    content_types = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+      <Default Extension="xml" ContentType="application/xml"/>
+      <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+      <Override PartName="/word/document.xml"
+        ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+    </Types>"""
+    rels = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+      <Relationship Id="rId1"
+        Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument"
+        Target="word/document.xml"/>
+    </Relationships>"""
+    document_xml = f"""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+      <w:body>{body_xml}</w:body>
+    </w:document>"""
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("[Content_Types].xml", content_types)
+        zf.writestr("_rels/.rels", rels)
+        zf.writestr("word/document.xml", document_xml)
+    return buf.getvalue()
+
+
+def test_knowledge_base_100_page_pdf_and_workers_docx_isolation(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. Build a 100-page Construction PDF (with concrete curing specs on page 73)
+    construction_pages = [
+        f"Construction manual section {p}. General site overview and standard time logs for project phase {p}."
+        for p in range(1, 101)
+    ]
+    construction_pages[72] = (
+        "Structural Concrete Specification: Reinforced concrete foundation slabs "
+        "require a minimum curing time of 28 days under wet burlap protection before loading."
+    )
+    construction_pdf = _build_pdf_bytes(construction_pages)
+
+    up_pdf = client.post(
+        "/upload",
+        files={
+            "file": (
+                "Construction_Manual_100p.pdf",
+                io.BytesIO(construction_pdf),
+                "application/pdf",
+            )
+        },
+    )
+    assert up_pdf.status_code == 201
+    assert up_pdf.json()["document"]["file_type"] == "pdf"
+    assert up_pdf.json()["document"]["page_count"] == 100
+    assert up_pdf.json()["chunks_created"] == 100
+
+    # 2. Build a multi-page Workers .docx containing paragraphs, a table, and a page break
+    workers_body = """
+      <w:p><w:r><w:t>Workers Handbook and Shift Policy</w:t></w:r></w:p>
+      <w:p><w:r><w:t>Every worker receives standard overtime pay at 1.5x rate after normal working time.</w:t></w:r></w:p>
+      <w:tbl>
+        <w:tr>
+          <w:tc><w:p><w:r><w:t>Worker Name</w:t></w:r></w:p></w:tc>
+          <w:tc><w:p><w:r><w:t>Department</w:t></w:r></w:p></w:tc>
+          <w:tc><w:p><w:r><w:t>Phone</w:t></w:r></w:p></w:tc>
+        </w:tr>
+        <w:tr>
+          <w:tc><w:p><w:r><w:t>Abebe Kebede</w:t></w:r></w:p></w:tc>
+          <w:tc><w:p><w:r><w:t>Masonry Crew</w:t></w:r></w:p></w:tc>
+          <w:tc><w:p><w:r><w:t>+251 911556677</w:t></w:r></w:p></w:tc>
+        </w:tr>
+      </w:tbl>
+      <w:p><w:r><w:br w:type="page"/></w:r></w:p>
+      <w:p><w:r><w:t>Night shift workers must wear reflective vests and check in with the foreman.</w:t></w:r></w:p>
+    """
+    workers_docx = _build_docx_bytes(workers_body)
+
+    up_docx = client.post(
+        "/upload",
+        files={
+            "file": (
+                "Workers_Handbook.docx",
+                io.BytesIO(workers_docx),
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            )
+        },
+    )
+    assert up_docx.status_code == 201
+    docx_doc = up_docx.json()["document"]
+    assert docx_doc["file_type"] == "docx"
+    assert docx_doc["page_count"] == 2
+
+    # Duplicate .docx upload returns 409 Conflict
+    dup_docx = client.post(
+        "/upload",
+        files={
+            "file": (
+                "Workers_Handbook_copy.docx",
+                io.BytesIO(workers_docx),
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            )
+        },
+    )
+    assert dup_docx.status_code == 409
+
+    # Spoofed .docx missing ZIP magic header returns 400
+    bad_docx = client.post(
+        "/upload",
+        files={"file": ("fake.docx", io.BytesIO(b"not a zip"), "application/octet-stream")},
+    )
+    assert bad_docx.status_code == 400
+
+    # Mock Ollama so we can inspect the exact source chunks passed to the LLM
+    captured_prompts: list[str] = []
+
+    class _FakeResp:
+        status_code = 200
+
+        def raise_for_status(self) -> None:
+            pass
+
+        def json(self) -> dict:
+            return {"message": {"content": "Grounded mock reply."}}
+
+    def _fake_post(_url: str, json: dict, timeout: float) -> _FakeResp:
+        captured_prompts.append(json["messages"][-1]["content"])
+        return _FakeResp()
+
+    monkeypatch.setattr(httpx, "post", _fake_post)
+
+    # 3. Construction question -> ONLY Construction_Manual_100p.pdf page 73 (zero Workers leak!)
+    c_resp = client.post(
+        "/search",
+        json={"query": "what is the concrete curing time for slabs?", "use_ai": True},
+    )
+    assert c_resp.status_code == 200
+    c_results = c_resp.json()["results"]
+    assert len(c_results) >= 1
+    assert all(r["filename"] == "Construction_Manual_100p.pdf" for r in c_results)
+    assert c_results[0]["page_number"] == 73
+    assert "28 days" in c_results[0]["content"]
+    assert "Workers_Handbook.docx" not in captured_prompts[-1]
+
+    # 4. Workers question -> ONLY Workers_Handbook.docx (including table text, zero Construction leak!)
+    w_resp = client.post(
+        "/search",
+        json={"query": "what is Abebe Kebede masonry crew overtime?", "use_ai": True},
+    )
+    assert w_resp.status_code == 200
+    w_results = w_resp.json()["results"]
+    assert len(w_results) >= 1
+    assert all(r["filename"] == "Workers_Handbook.docx" for r in w_results)
+    assert "Abebe Kebede" in w_results[0]["content"]
+    assert "+251 911556677" in w_results[0]["content"]
+    assert "Construction_Manual_100p.pdf" not in captured_prompts[-1]
+
+    # 5. Explicit filename scoping ("in the workers doc") narrows even generic queries
+    scoped_resp = client.post(
+        "/search",
+        json={"query": "what about night shift in the workers doc?", "use_ai": True},
+    )
+    assert scoped_resp.status_code == 200
+    s_results = scoped_resp.json()["results"]
+    assert len(s_results) >= 1
+    assert all(r["filename"] == "Workers_Handbook.docx" for r in s_results)
+    assert s_results[0]["page_number"] == 2

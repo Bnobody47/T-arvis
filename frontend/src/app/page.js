@@ -9,14 +9,29 @@ const API_BASE_URL = (
 const MAX_FILE_SIZE_MB = 25;
 const MAX_FILE_SIZE_BYTES = MAX_FILE_SIZE_MB * 1024 * 1024;
 const MAX_HISTORY_TURNS = 4;
+const SUPPORTED_EXTS = [".pdf", ".docx", ".doc"];
 const HL_START = "[[HL]]";
 const HL_END = "[[/HL]]";
 
 const STARTER_PROMPTS = [
-  "Summarize this document",
+  "Summarize the main details in my documents",
   "What is the name, email, or phone number?",
-  "What are the key skills or experience?",
+  "What key rules, specs, or schedules are listed?",
 ];
+
+function getFileType(docOrFilename) {
+  if (typeof docOrFilename === "object" && docOrFilename?.file_type) {
+    return String(docOrFilename.file_type).toLowerCase();
+  }
+  const name = String(
+    typeof docOrFilename === "string"
+      ? docOrFilename
+      : docOrFilename?.filename || ""
+  ).toLowerCase();
+  if (name.endsWith(".docx")) return "docx";
+  if (name.endsWith(".doc")) return "doc";
+  return "pdf";
+}
 
 function formatFileSize(bytes) {
   if (typeof bytes !== "number" || Number.isNaN(bytes)) return "";
@@ -215,6 +230,7 @@ export default function HomePage() {
   const [useAi, setUseAi] = useState(false);
 
   const [documents, setDocuments] = useState([]);
+  const [selectedDocId, setSelectedDocId] = useState(null);
   const [loadingDocs, setLoadingDocs] = useState(true);
   const [docsError, setDocsError] = useState("");
 
@@ -312,12 +328,15 @@ export default function HomePage() {
       setUploadError("");
       setUploadSuccess("");
 
-      if (!file.name.toLowerCase().endsWith(".pdf")) {
-        setUploadError("Only PDF files (.pdf) are allowed.");
+      const lowerName = file.name.toLowerCase();
+      if (!SUPPORTED_EXTS.some((ext) => lowerName.endsWith(ext))) {
+        setUploadError(
+          "Unsupported file type. Please upload a PDF (.pdf) or Word document (.docx, .doc)."
+        );
         return;
       }
       if (file.size === 0) {
-        setUploadError("The selected PDF file is empty.");
+        setUploadError("The selected file is empty.");
         return;
       }
       if (file.size > MAX_FILE_SIZE_BYTES) {
@@ -431,6 +450,7 @@ export default function HomePage() {
       }
 
       setDocuments((prev) => prev.filter((doc) => doc.id !== documentId));
+      setSelectedDocId((prev) => (prev === documentId ? null : prev));
       setMessages((prev) =>
         prev.map((msg) =>
           msg.role === "assistant" && Array.isArray(msg.sources)
@@ -513,6 +533,9 @@ export default function HomePage() {
 
       try {
         const payload = { query: question };
+        if (selectedDocId !== null) {
+          payload.document_id = selectedDocId;
+        }
         if (searchMode === "ai") {
           payload.use_ai = useAi;
           if (useAi && historyPayload.length > 0) {
@@ -670,7 +693,7 @@ export default function HomePage() {
         setSending(false);
       }
     },
-    [aiModel, draft, messages, searchMode, sending, useAi]
+    [aiModel, draft, messages, searchMode, selectedDocId, sending, useAi]
   );
 
   const handleSubmit = (event) => {
@@ -719,9 +742,9 @@ export default function HomePage() {
               T
             </div>
             <div>
-              <h1 className="brand-title">T-arvis PDF Chat</h1>
+              <h1 className="brand-title">T-arvis Knowledge Base</h1>
               <p className="brand-subtitle">
-                Grounded RAG chat powered by PostgreSQL FTS
+                PDF &amp; Word RAG chat powered by PostgreSQL FTS
                 {searchMode === "ai" ? " + local Ollama" : ""}
               </p>
             </div>
@@ -785,7 +808,7 @@ export default function HomePage() {
             <input
               ref={fileInputRef}
               type="file"
-              accept=".pdf,application/pdf"
+              accept=".pdf,.docx,.doc,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/msword"
               className="dropzone-input"
               onChange={handleFileInputChange}
               disabled={uploading}
@@ -795,16 +818,16 @@ export default function HomePage() {
             </div>
             {uploading ? (
               <>
-                <p className="dropzone-primary">Indexing PDF…</p>
+                <p className="dropzone-primary">Indexing document…</p>
                 <p className="dropzone-hint">{uploadingName}</p>
               </>
             ) : (
               <>
                 <p className="dropzone-primary">
-                  Drop a PDF here or <span>browse</span>
+                  Drop a PDF or Word doc or <span>browse</span>
                 </p>
                 <p className="dropzone-hint">
-                  PDF only · up to {MAX_FILE_SIZE_MB} MB · selectable text
+                  PDF, DOCX, DOC · up to {MAX_FILE_SIZE_MB} MB
                 </p>
               </>
             )}
@@ -857,25 +880,50 @@ export default function HomePage() {
               <div className="empty-sidebar">Loading documents…</div>
             ) : documents.length === 0 ? (
               <div className="empty-sidebar">
-                <strong>No PDFs uploaded yet</strong>
-                Upload a PDF above to start chatting with it.
+                <strong>No documents uploaded yet</strong>
+                Upload PDF or Word files (.docx, .doc) above to build your
+                searchable knowledge base.
               </div>
             ) : (
               <ul className="doc-list">
                 {documents.map((doc) => {
                   const isConfirming = confirmDeleteId === doc.id;
                   const isDeleting = deletingId === doc.id;
+                  const isSelected = selectedDocId === doc.id;
+                  const ftype = getFileType(doc);
+                  const isWord = ftype === "docx" || ftype === "doc";
                   return (
-                    <li key={doc.id} className="doc-item">
+                    <li
+                      key={doc.id}
+                      className={`doc-item${isSelected ? " is-selected" : ""}`}
+                    >
                       <div className="doc-item-row">
-                        <div className="doc-icon">
+                        <div className={`doc-icon${isWord ? " is-word" : ""}`}>
                           <FileIcon />
                         </div>
-                        <div className="doc-meta">
+                        <button
+                          type="button"
+                          className="doc-meta-btn"
+                          title={
+                            isSelected
+                              ? "Click to search all documents"
+                              : `Click to focus chat on ${doc.filename}`
+                          }
+                          onClick={() =>
+                            setSelectedDocId((prev) =>
+                              prev === doc.id ? null : doc.id
+                            )
+                          }
+                        >
                           <p className="doc-name" title={doc.filename}>
                             {doc.filename}
                           </p>
                           <p className="doc-details">
+                            <span
+                              className={`type-chip${isWord ? " is-word" : ""}`}
+                            >
+                              {ftype.toUpperCase()}
+                            </span>{" "}
                             {doc.page_count}{" "}
                             {doc.page_count === 1 ? "page" : "pages"} ·{" "}
                             {formatFileSize(doc.file_size)}
@@ -883,12 +931,12 @@ export default function HomePage() {
                               ? ` · ${doc.chunk_count} chunks`
                               : ""}
                           </p>
-                        </div>
+                        </button>
                         {!isConfirming && (
                           <button
                             type="button"
                             className="icon-btn"
-                            title="Delete PDF"
+                            title="Delete document"
                             aria-label={`Delete ${doc.filename}`}
                             onClick={() => setConfirmDeleteId(doc.id)}
                           >
@@ -899,7 +947,7 @@ export default function HomePage() {
 
                       {isConfirming && (
                         <div className="confirm-bar">
-                          <span>Remove this PDF?</span>
+                          <span>Remove this document?</span>
                           <div className="confirm-actions">
                             <button
                               type="button"
@@ -936,6 +984,24 @@ export default function HomePage() {
               <span>Ask your documents</span>
             </div>
             <div className="chat-header-actions">
+              {documents.length > 0 && (
+                <select
+                  className="scope-select"
+                  aria-label="Document scope"
+                  value={selectedDocId === null ? "all" : String(selectedDocId)}
+                  onChange={(event) => {
+                    const val = event.target.value;
+                    setSelectedDocId(val === "all" ? null : Number(val));
+                  }}
+                >
+                  <option value="all">All documents ({documents.length})</option>
+                  {documents.map((doc) => (
+                    <option key={doc.id} value={String(doc.id)}>
+                      {doc.filename}
+                    </option>
+                  ))}
+                </select>
+              )}
               {searchMode === "ai" && (
                 <label className="ai-toggle">
                   <input

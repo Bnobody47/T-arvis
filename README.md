@@ -2,7 +2,9 @@
 
 A fast, deterministic **keyword-only PDF search app** built with **Next.js**, **Python + FastAPI**, **PyMuPDF (`fitz`)**, and **PostgreSQL Full-Text Search (FTS)**.
 
-- **No AI runtime required:** Runs with zero LLM calls, zero embedding models, and zero vector database extensions (`pgvector` is not required).
+- **Multi-format knowledge base:** Supports **PDF (`.pdf`)** and **Word (`.docx` with paragraphs & tables in exact order + page breaks; legacy `.doc` via Word/LibreOffice if installed)** with SHA-256 deduplication and automatic `file_type` tracking.
+- **Multi-document precision:** Ranks by distinct matched query terms + `ts_rank_cd` proximity, auto-scopes when a query names a file (e.g., *"in the workers doc"*), offers a document scope dropdown / clickable sidebar filter, and drops weak 1-term cross-document noise in AI mode so answers stay strictly grounded in the right document.
+- **No AI runtime required in keyword mode:** Runs with zero LLM calls, zero embedding models, and zero vector database extensions (`pgvector` is not required).
 - **Exact & stemmed matching:** Uses PostgreSQL's `'english'` text search configuration so stop words (e.g., *how*, *of*, *the*) are dropped and word forms stem naturally (e.g., *day* matches *days*).
 - **Ranked OR-matching with extractive snippets:** Matches passages containing *any* important query word, ranks passages with more matching terms / closer proximity higher via `ts_rank_cd`, extracts the best-matching sentence(s) per result (with a **Show full passage** toggle), and highlights every match in the UI with safe React `<mark>` rendering.
 - **Dormant AI mode preserved:** AI/embedding/Ollama hooks remain cleanly isolated in `backend/ai_service.py` behind `SEARCH_MODE=ai` (off by default).
