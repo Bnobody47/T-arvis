@@ -14,7 +14,7 @@ const HL_START = "[[HL]]";
 const HL_END = "[[/HL]]";
 
 const STARTER_PROMPTS = [
-  "Summarize the key details in my documents",
+  "Summarize this document",
   "What is the name, email, or phone number?",
   "ስሙ እና ስልክ ቁጥሩ ምንድን ነው?",
 ];
@@ -281,8 +281,6 @@ export default function HomePage() {
   const [backendStatus, setBackendStatus] = useState("checking"); // checking | online | offline
   const [searchMode, setSearchMode] = useState("keyword");
   const [aiStatus, setAiStatus] = useState(null);
-  const [aiModel, setAiModel] = useState("");
-  const [embeddingModel, setEmbeddingModel] = useState("");
   const [hybridEnabled, setHybridEnabled] = useState(false);
   const [embedStats, setEmbedStats] = useState(null);
   const [indexingVectors, setIndexingVectors] = useState(false);
@@ -319,7 +317,6 @@ export default function HomePage() {
         const data = await resp.json();
         setEmbedStats(data);
         setHybridEnabled(Boolean(data?.enabled));
-        if (data?.model) setEmbeddingModel(data.model);
       }
     } catch {
       // Non-blocking status check
@@ -348,8 +345,6 @@ export default function HomePage() {
             const aiData = await aiResp.json();
             setAiStatus(aiData);
             setHybridEnabled(Boolean(aiData?.hybrid_search));
-            if (aiData?.model) setAiModel(aiData.model);
-            if (aiData?.embedding_model) setEmbeddingModel(aiData.embedding_model);
           }
         } catch {
           setAiStatus(null);
@@ -452,23 +447,10 @@ export default function HomePage() {
         const data = await response.json();
         const docName = data?.document?.filename || file.name;
         const pageCount = data?.document?.page_count;
-        const chunkCount = data?.chunks_created;
 
         setUploadSuccess(
-          `Uploaded “${docName}”${
-            pageCount ? ` (${pageCount} ${pageCount === 1 ? "page" : "pages"}` : ""
-          }${
-            chunkCount != null
-              ? `${pageCount ? ", " : " ("}${chunkCount} ${
-                  chunkCount === 1 ? "chunk" : "chunks"
-                })`
-              : pageCount
-                ? ")"
-                : ""
-          }${
-            data?.chunks_embedded > 0
-              ? ` · ${data.chunks_embedded} vectorized`
-              : ""
+          `Added “${docName}”${
+            pageCount ? ` (${pageCount} ${pageCount === 1 ? "page" : "pages"})` : ""
           }.`
         );
         if (data?.embedding_warning) {
@@ -585,9 +567,7 @@ export default function HomePage() {
       }
       const data = await resp.json();
       setEmbedStats({ enabled: true, ...data });
-      setIndexMessage(
-        `Indexed ${data.indexed_now ?? 0} chunk(s) · ${data.embedded_chunks}/${data.total_chunks} ready.`
-      );
+      setIndexMessage("Documents updated for smart search.");
     } catch {
       setUploadError(
         `Unable to reach the backend at ${API_BASE_URL}. Make sure FastAPI is running.`
@@ -646,7 +626,6 @@ export default function HomePage() {
           id: assistantMsgId,
           role: "assistant",
           mode: searchMode === "ai" && useAi ? "ai" : "keyword",
-          model: aiModel,
           content: "",
           hasAiAnswer: false,
           aiError: "",
@@ -721,13 +700,11 @@ export default function HomePage() {
             metaMode = event.mode || metaMode;
             const sources = Array.isArray(event.results) ? event.results : [];
             metaSourcesCount = sources.length;
-            if (event.model) setAiModel(event.model);
 
             updateAssistant((msg) => ({
               ...msg,
               mode: metaMode,
               retrievalMode: event.retrieval_mode || metaMode,
-              model: event.model || msg.model,
               answerSource: event.answer_source || (metaMode === "ai" ? "ollama" : "keyword"),
               usedFallbackContext: Boolean(event.used_fallback_context),
               sources,
@@ -735,9 +712,9 @@ export default function HomePage() {
                 metaMode === "keyword"
                   ? sources.length > 0
                     ? `Found ${sources.length} matching ${
-                        sources.length === 1 ? "excerpt" : "excerpts"
-                      } in your PDFs.`
-                    : "No matching passages found. Try different keywords—keyword search matches words rather than synonyms."
+                        sources.length === 1 ? "passage" : "passages"
+                      }.`
+                    : "No matching passages found. Try different keywords."
                   : msg.content,
             }));
 
@@ -768,7 +745,7 @@ export default function HomePage() {
               content:
                 streamedText ||
                 (metaSourcesCount > 0
-                  ? "Ollama could not generate a written answer — showing matching PDF excerpts below."
+                  ? "Could not generate an answer right now — here are the matching passages."
                   : streamError),
             }));
             if (metaSourcesCount > 0) {
@@ -829,7 +806,7 @@ export default function HomePage() {
         setSending(false);
       }
     },
-    [aiModel, draft, messages, searchMode, selectedDocId, sending, useAi]
+    [draft, messages, searchMode, selectedDocId, sending, useAi]
   );
 
   const handleSubmit = (event) => {
@@ -878,24 +855,13 @@ export default function HomePage() {
               T
             </div>
             <div>
-              <h1 className="brand-title">T-arvis Knowledge Base</h1>
-              <p className="brand-subtitle">
-                PDF &amp; Word RAG chat powered by PostgreSQL FTS
-                {searchMode === "ai" ? " + local Ollama" : ""}
-              </p>
+              <h1 className="brand-title">T-arvis</h1>
+              <p className="brand-subtitle">Ask your documents</p>
             </div>
           </div>
 
           <div className="topbar-badges">
-            <span className="pill pill-mode">
-              <SparkIcon />
-              {searchMode === "ai"
-                ? hybridEnabled
-                  ? `Hybrid RRF · ${embeddingModel || "nomic"} + ${aiModel || "Ollama"}`
-                  : `FTS + Ollama${aiModel ? ` · ${aiModel}` : ""}`
-                : "Keyword Only"}
-            </span>
-            <span className="pill">
+            <span className="pill status-pill">
               <span
                 className={`status-dot ${
                   backendStatus === "online"
@@ -906,10 +872,10 @@ export default function HomePage() {
                 }`}
               />
               {backendStatus === "online"
-                ? "API connected"
+                ? "Connected"
                 : backendStatus === "offline"
-                  ? "API offline"
-                  : "Connecting..."}
+                  ? "Offline"
+                  : "Connecting"}
             </span>
           </div>
         </div>
@@ -919,49 +885,31 @@ export default function HomePage() {
         {/* Left Panel: PDF Management */}
         <aside className="panel sidebar-panel" aria-label="PDF management">
           <div className="panel-header">
-            <h2 className="panel-title">Knowledge Base</h2>
+            <h2 className="panel-title">Documents</h2>
             <span className="count-badge">{documents.length}</span>
           </div>
 
-          {hybridEnabled && embedStats && (
+          {hybridEnabled && embedStats && embedStats.missing_chunks > 0 && (
             <div className="vector-status-card">
               <div className="vector-status-info">
-                <span
-                  className={`vector-dot${
-                    embedStats.total_chunks > 0 && embedStats.missing_chunks === 0
-                      ? " ready"
-                      : embedStats.missing_chunks > 0
-                        ? " pending"
-                        : ""
-                  }`}
-                />
-                <span className="vector-status-text">
-                  {embedStats.total_chunks === 0
-                    ? `Vectors ready (${embedStats.model})`
-                    : embedStats.missing_chunks === 0
-                      ? `${embedStats.embedded_chunks}/${embedStats.total_chunks} chunks vectorized`
-                      : `${embedStats.missing_chunks} chunk${
-                          embedStats.missing_chunks === 1 ? "" : "s"
-                        } need indexing`}
-                </span>
+                <span className="vector-dot pending" />
+                <span className="vector-status-text">Finish indexing files</span>
               </div>
-              {embedStats.missing_chunks > 0 && (
-                <button
-                  type="button"
-                  className="btn-index"
-                  onClick={handleBackfillVectors}
-                  disabled={indexingVectors}
-                >
-                  {indexingVectors ? (
-                    <>
-                      <span className="spinner spinner-sm" />
-                      Indexing
-                    </>
-                  ) : (
-                    "Index now"
-                  )}
-                </button>
-              )}
+              <button
+                type="button"
+                className="btn-index"
+                onClick={handleBackfillVectors}
+                disabled={indexingVectors}
+              >
+                {indexingVectors ? (
+                  <>
+                    <span className="spinner spinner-sm" />
+                    Updating
+                  </>
+                ) : (
+                  "Update"
+                )}
+              </button>
             </div>
           )}
 
@@ -1012,16 +960,16 @@ export default function HomePage() {
             </div>
             {uploading ? (
               <>
-                <p className="dropzone-primary">Indexing document…</p>
+                <p className="dropzone-primary">Adding file…</p>
                 <p className="dropzone-hint">{uploadingName}</p>
               </>
             ) : (
               <>
                 <p className="dropzone-primary">
-                  Drop a PDF or Word doc or <span>browse</span>
+                  Drop a file or <span>browse</span>
                 </p>
                 <p className="dropzone-hint">
-                  PDF, DOCX, DOC · up to {MAX_FILE_SIZE_MB} MB
+                  PDF or Word · up to {MAX_FILE_SIZE_MB} MB
                 </p>
               </>
             )}
@@ -1074,9 +1022,8 @@ export default function HomePage() {
               <div className="empty-sidebar">Loading documents…</div>
             ) : documents.length === 0 ? (
               <div className="empty-sidebar">
-                <strong>No documents uploaded yet</strong>
-                Upload PDF or Word files (.docx, .doc) above to build your
-                searchable knowledge base.
+                <strong>No documents yet</strong>
+                Upload a PDF or Word file to get started.
               </div>
             ) : (
               <ul className="doc-list">
@@ -1121,9 +1068,6 @@ export default function HomePage() {
                             {doc.page_count}{" "}
                             {doc.page_count === 1 ? "page" : "pages"} ·{" "}
                             {formatFileSize(doc.file_size)}
-                            {typeof doc.chunk_count === "number"
-                              ? ` · ${doc.chunk_count} chunks`
-                              : ""}
                           </p>
                         </button>
                         {!isConfirming && (
@@ -1174,8 +1118,8 @@ export default function HomePage() {
         <section className="panel chat-panel" aria-label="Chat with your PDFs">
           <div className="chat-header">
             <div className="chat-header-title">
-              <ChatIcon size={18} />
-              <span>Ask your documents</span>
+              <ChatIcon size={17} />
+              <span>Chat</span>
             </div>
             <div className="chat-header-actions">
               {documents.length > 0 && (
@@ -1188,7 +1132,7 @@ export default function HomePage() {
                     setSelectedDocId(val === "all" ? null : Number(val));
                   }}
                 >
-                  <option value="all">All documents ({documents.length})</option>
+                  <option value="all">All documents</option>
                   {documents.map((doc) => (
                     <option key={doc.id} value={String(doc.id)}>
                       {doc.filename}
@@ -1204,14 +1148,14 @@ export default function HomePage() {
                     onClick={() => setUseAi(true)}
                   >
                     <SparkIcon />
-                    <span>{hybridEnabled ? "Hybrid + AI" : "AI"}</span>
+                    <span>Smart</span>
                   </button>
                   <button
                     type="button"
                     className={`seg-btn${!useAi ? " is-active" : ""}`}
                     onClick={() => setUseAi(false)}
                   >
-                    Keyword
+                    Exact
                   </button>
                 </div>
               )}
@@ -1222,7 +1166,7 @@ export default function HomePage() {
                   onClick={clearChat}
                   disabled={sending}
                 >
-                  Clear chat
+                  Clear
                 </button>
               )}
             </div>
@@ -1240,28 +1184,12 @@ export default function HomePage() {
             {messages.length === 0 ? (
               <div className="chat-empty">
                 <div className="state-icon">
-                  <ChatIcon size={22} />
+                  <SparkIcon />
                 </div>
-                <h2 className="state-title">Ask your knowledge base</h2>
+                <h2 className="state-title">What would you like to know?</h2>
                 <p className="state-desc">
-                  {searchMode === "ai" && useAi
-                    ? hybridEnabled
-                      ? "Combines exact PostgreSQL FTS keywords with nomic-embed-text semantic vectors (RRF) so both exact terms and synonyms find the right document fast."
-                      : "Retrieves the most relevant PDF & Word chunks from PostgreSQL and streams a cited answer from local Ollama."
-                    : "Enter keywords or phrases below to extract matching PDF & Word passages with exact page numbers."}
+                  Ask a question about your documents in English or አማርኛ.
                 </p>
-                <div className="cap-tags">
-                  <span className="cap-tag">PDF · DOCX · DOC</span>
-                  <span className="cap-tag is-cyan">English &amp; አማርኛ</span>
-                  {hybridEnabled && (
-                    <span className="cap-tag is-violet">
-                      FTS + Semantic RRF
-                    </span>
-                  )}
-                  <span className="cap-tag is-emerald">
-                    Instant Contact Match
-                  </span>
-                </div>
                 {documents.length > 0 && (
                   <div className="starter-chips">
                     {STARTER_PROMPTS.map((prompt) => (
@@ -1302,33 +1230,9 @@ export default function HomePage() {
                     >
                       <div className="assistant-meta">
                         <span className="assistant-label">
-                          {msg.answerSource === "direct" ? (
-                            <>
-                              <SparkIcon /> T-arvis · Direct Match
-                            </>
-                          ) : msg.mode === "ai" &&
-                              (msg.hasAiAnswer || msg.isStreaming) ? (
-                            <>
-                              <SparkIcon /> T-arvis ·{" "}
-                              {msg.retrievalMode === "hybrid"
-                                ? "Hybrid RRF"
-                                : msg.retrievalMode === "semantic"
-                                  ? "Semantic"
-                                  : "Ollama"}
-                              {msg.model ? ` (${msg.model})` : ""}
-                            </>
-                          ) : (
-                            "T-arvis · Keyword Retrieval"
-                          )}
+                          <SparkIcon /> T-arvis
                         </span>
                         <div className="meta-right">
-                          {!msg.isStreaming && msg.totalSec !== null && (
-                            <span className="latency-pill">
-                              {msg.firstTokenSec !== null
-                                ? `${msg.firstTokenSec}s first · ${msg.totalSec}s`
-                                : `${msg.totalSec}s`}
-                            </span>
-                          )}
                           {!msg.isStreaming && msg.content && !msg.isError && (
                             <button
                               type="button"
@@ -1362,11 +1266,7 @@ export default function HomePage() {
                       {msg.isStreaming && !msg.content ? (
                         <div className="thinking-inline">
                           <span className="spinner" />
-                          <span>
-                            {msg.mode === "ai"
-                              ? "Searching PDFs & generating reply…"
-                              : "Searching PDFs…"}
-                          </span>
+                          <span>Thinking…</span>
                         </div>
                       ) : (
                         <p className="assistant-text">
@@ -1379,15 +1279,6 @@ export default function HomePage() {
                           )}
                         </p>
                       )}
-
-                      {msg.hasAiAnswer &&
-                        msg.usedFallbackContext &&
-                        msg.answerSource !== "direct" && (
-                          <p className="assistant-note">
-                            No exact keywords matched — answered from contact or
-                            opening excerpts below.
-                          </p>
-                        )}
 
                       {sources.length > 0 && (
                         <div className="sources-block">
@@ -1435,14 +1326,6 @@ export default function HomePage() {
                                   >
                                     <header className="result-card-header">
                                       <div className="result-source">
-                                        <span className="rank-chip">
-                                          #{index + 1}
-                                        </span>
-                                        {index === 0 && (
-                                          <span className="best-match-badge">
-                                            Best match
-                                          </span>
-                                        )}
                                         <span className="result-filename">
                                           {src.filename}
                                         </span>
@@ -1455,35 +1338,6 @@ export default function HomePage() {
                                         <span className="page-badge">
                                           Page {src.page_number}
                                         </span>
-                                      </div>
-                                      <div className="meta-right">
-                                        {src.match_type &&
-                                          src.match_type !== "fallback" && (
-                                            <span
-                                              className={`match-badge is-${src.match_type}`}
-                                            >
-                                              {src.match_type === "hybrid"
-                                                ? "Hybrid"
-                                                : src.match_type === "semantic"
-                                                  ? "Semantic"
-                                                  : "Keyword"}
-                                            </span>
-                                          )}
-                                        {typeof src.semantic_score === "number" && (
-                                          <span
-                                            className="score-badge"
-                                            title="Cosine similarity (nomic-embed-text)"
-                                          >
-                                            {Math.round(src.semantic_score * 100)}%
-                                            sim
-                                          </span>
-                                        )}
-                                        {typeof src.score === "number" &&
-                                          src.score > 0 && (
-                                            <span className="score-badge">
-                                              FTS {src.score.toFixed(2)}
-                                            </span>
-                                          )}
                                       </div>
                                     </header>
                                     <p className="source-passage">
@@ -1506,8 +1360,8 @@ export default function HomePage() {
                                           }
                                         >
                                           {isExpanded
-                                            ? "Show key excerpt only ▲"
-                                            : "Show full passage ▼"}
+                                            ? "Show less"
+                                            : "Show more"}
                                         </button>
                                       </div>
                                     )}
@@ -1535,8 +1389,8 @@ export default function HomePage() {
                 aria-label="Ask a question about your PDFs"
                 placeholder={
                   messages.length > 0
-                    ? "Ask a follow-up in English or አማርኛ…"
-                    : "Ask in English or አማርኛ (e.g., ስሙ እና ስልክ ቁጥሩ / summary)…"
+                    ? "Ask a follow-up…"
+                    : "Ask a question in English or አማርኛ…"
                 }
                 value={draft}
                 onChange={(event) => setDraft(event.target.value)}
@@ -1565,8 +1419,7 @@ export default function HomePage() {
               )}
             </div>
             <p className="composer-hint">
-              Enter to send · Shift+Enter for new line · Answers are grounded in
-              your uploaded PDFs.
+              Enter to send · Shift+Enter for new line
             </p>
           </form>
         </section>
