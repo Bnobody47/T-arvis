@@ -21,16 +21,51 @@ EMPTY_PDF_MESSAGE: Final[str] = (
     "Scanned PDFs require OCR (coming in a later version)."
 )
 
+ETHIOPIC_RE = re.compile(r"[\u1200-\u137F\u1380-\u139F\u2D80-\u2DDF]")
+_ETHIOPIC_PUNCT_RE = re.compile(r"[።፣፤፥፦፧፨፡]+")
+
 _BULLET_LINE_RE = re.compile(r"^(?:[-*•▪◦●]|\d+[.)]|[A-Za-z][.)])\s+")
-_SENTENCE_END_RE = re.compile(r"[.!?:;]$")
+_SENTENCE_END_RE = re.compile(r"[.!?:;።፧]$")
 
 _HL_TOKEN_RE = re.compile(r"\[\[HL\]\](.*?)\[\[/HL\]\]", re.DOTALL)
 _HL_TAG_RE = re.compile(r"\[\[/?HL\]\]")
-_SENTENCE_BOUNDARY_RE = re.compile(r"([.!?][\"')\]]*)(\s+)(?=(?:\[\[HL\]\])?[A-Z0-9\"'(\[])")
+# Split on English sentence punctuation (.!?) or Ethiopic sentence enders (።፧).
+_SENTENCE_BOUNDARY_RE = re.compile(
+    r"((?:[.!?][\"')\]]*)|(?:[።፧][\"')\]]*))(\s+)(?=(?:\[\[HL\]\])?(?:[A-Z0-9\"'(\[]|[\u1200-\u137F]))"
+)
 _QUESTION_NUMERIC_RE = re.compile(
-    r"\b(?:how\s+many|how\s+much|how\s+long|how\s+often|number\s+of|percentage|percent|amount|when|date|deadline|duration)\b",
+    r"(?:\b(?:how\s+many|how\s+much|how\s+long|how\s+often|number\s+of|percentage|percent|amount|when|date|deadline|duration)\b|ስንት|መቼ|ምን\s+ያህል|ቀናት|ብዛት)",
     re.IGNORECASE,
 )
+
+
+def contains_ethiopic(text: str) -> bool:
+    """Return True if text contains any Ethiopic (Amharic/Ge'ez) characters."""
+    return bool(ETHIOPIC_RE.search(text or ""))
+
+
+def replace_ethiopic_punctuation(text: str, replacement: str = " ") -> str:
+    """Replace Ethiopic punctuation marks (።፣፤፥፦፧፨፡) with whitespace for tokenization."""
+    return _ETHIOPIC_PUNCT_RE.sub(replacement, text or "")
+
+
+def ethiopic_morphology_regex(term: str) -> str:
+    """Build a compact regex matching common Ethiopic final-vowel inflections.
+
+    Example: 'ፈቃድ' -> 'ፈቃ[ደ-ዶ]' (matches ፈቃድ, ፈቃዱ, ፈቃዶች, ...)
+             'ቤት'  -> 'ቤ[ተ-ቶ]'  (matches ቤት, ቤቱ, ቤቶች, ቤታችን, ...)
+             'ስልክ' -> 'ስል[ከ-ኮ]' (matches ስልክ, ስልኩ, ስልኬ, ...)
+    """
+    if not term:
+        return ""
+    last = term[-1]
+    cp = ord(last)
+    # In Ethiopic Unicode, consonant rows are 8-slot blocks where offset % 8 == 5
+    # is the 6th-order (sädis / vowelless) form (e.g. ድ, ት, ክ, ር, ን, ል, ም, ስ, ብ).
+    if len(term) >= 2 and 0x1200 <= cp <= 0x1356 and ((cp - 0x1200) % 8) == 5:
+        base = cp - 5
+        return re.escape(term[:-1]) + f"[{chr(base)}-{chr(base + 6)}]"
+    return re.escape(term)
 _ABBREVIATIONS: Final[frozenset[str]] = frozenset(
     {
         "mr",
@@ -187,14 +222,21 @@ def _find_best_split(text: str, start: int, end: int, chunk_size: int) -> int:
     if idx != -1:
         return min_split + idx
 
-    # 2. Sentence ending followed by space or newline
+    # 2. Sentence ending (Latin or Ethiopic ። / ፧) followed by space or newline
     best_sentence = -1
-    for sep in (". ", "? ", "! ", ".\n", "?\n", "!\n"):
+    for sep in (". ", "? ", "! ", ".\n", "?\n", "!\n", "። ", "።\n", "፧ ", "፧\n"):
         pos = window.rfind(sep)
         if pos != -1:
             candidate = pos + 1  # Keep punctuation with the preceding chunk
             if candidate > best_sentence:
                 best_sentence = candidate
+    if best_sentence == -1:
+        for sep in ("።", "፧"):
+            pos = window.rfind(sep)
+            if pos != -1:
+                candidate = pos + 1
+                if candidate > best_sentence:
+                    best_sentence = candidate
     if best_sentence != -1:
         return min_split + best_sentence
 
@@ -203,8 +245,8 @@ def _find_best_split(text: str, start: int, end: int, chunk_size: int) -> int:
     if idx != -1:
         return min_split + idx
 
-    # 4. Whitespace
-    idx = window.rfind(" ")
+    # 4. Whitespace or Ethiopic word separator (፡)
+    idx = max(window.rfind(" "), window.rfind("፡"))
     if idx != -1:
         return min_split + idx
 
@@ -368,7 +410,7 @@ def _split_into_sentences(text: str) -> list[tuple[str, str]]:
         for match in _SENTENCE_BOUNDARY_RE.finditer(segment):
             punct_and_close = match.group(1)
             ws = match.group(2)
-            # Only guard abbreviation rules on periods (not ? or !).
+            # Only guard abbreviation rules on Latin periods (not ?, !, ።, or ፧).
             if punct_and_close.startswith(".") and _is_abbreviation_before_dot(
                 segment[cursor : match.start()]
             ):
@@ -435,10 +477,14 @@ def extract_best_snippet(
         total_chars = len(best_plain)
 
         if max_sentences > 1:
-            # If the top match is a short heading ending with ':', pull the next sentence in.
+            # If the top match is a heading ending with ':' or a short sentence-less title, pull the next sentence in.
+            is_heading = best_plain.endswith(":") or (
+                len(best_plain) < 45
+                and not best_plain.endswith((".", "?", "!", "።", "፧"))
+            )
             if (
                 best_idx + 1 < len(sentences)
-                and (best_plain.endswith(":") or len(best_plain) < 45)
+                and is_heading
                 and scored[best_idx + 1][1] == 0
                 and total_chars + len(scored[best_idx + 1][3]) <= max_chars
             ):

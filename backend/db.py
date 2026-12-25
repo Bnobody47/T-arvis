@@ -22,7 +22,107 @@ from psycopg.errors import UniqueViolation
 from psycopg.rows import dict_row
 
 import config
-from pdf_utils import extract_best_snippet
+from pdf_utils import (
+    contains_ethiopic,
+    ethiopic_morphology_regex,
+    extract_best_snippet,
+    replace_ethiopic_punctuation,
+)
+
+# Common Amharic function/question words skipped during keyword matching.
+_AMHARIC_STOP_WORDS: frozenset[str] = frozenset(
+    {
+        "ነው",
+        "ናት",
+        "ናቸው",
+        "ነበር",
+        "ነበሩ",
+        "እና",
+        "ወይም",
+        "ግን",
+        "ነገር",
+        "ላይ",
+        "ውስጥ",
+        "ጋር",
+        "ወደ",
+        "ስለ",
+        "ከ",
+        "በ",
+        "ለ",
+        "የ",
+        "ምን",
+        "ምንድን",
+        "ማን",
+        "የት",
+        "መቼ",
+        "እንዴት",
+        "ስንት",
+        "ይህ",
+        "ያ",
+        "እነዚህ",
+        "እነዚያ",
+        "የሆነ",
+        "ሆኖ",
+        "እባክህ",
+        "እባክዎ",
+        "ንገረኝ",
+        "አሳየኝ",
+        "ስጠኝ",
+        "እሱ",
+        "እሷ",
+        "እነሱ",
+        "የእሱ",
+        "የእሷ",
+        "የእነሱ",
+        "በዚህ",
+        "ከዚህ",
+        "ስለዚህ",
+    }
+)
+
+
+def _split_bilingual_query(query: str) -> tuple[list[str], str]:
+    """Split a mixed Amharic+English query into (amharic_terms, english_subquery)."""
+    cleaned = replace_ethiopic_punctuation(query, " ")
+    amharic_terms: list[str] = []
+    seen_am: set[str] = set()
+    latin_parts: list[str] = []
+
+    for raw_tok in re.split(r"[\s.,;:!?()\[\]{}\"'/\\|]+", cleaned):
+        tok = raw_tok.strip()
+        if not tok:
+            continue
+        if contains_ethiopic(tok):
+            if tok in _AMHARIC_STOP_WORDS or len(tok) < 2:
+                continue
+            if tok not in seen_am:
+                seen_am.add(tok)
+                amharic_terms.append(tok)
+        else:
+            latin_parts.append(tok)
+
+    return amharic_terms, " ".join(latin_parts).strip()
+
+
+def _highlight_ethiopic_terms(text: str, terms: Sequence[str]) -> str:
+    """Wrap matched Amharic tokens (and containing words) in [[HL]]...[[/HL]]."""
+    if not text or not terms:
+        return text
+
+    result = text
+    # Sort longer terms first so shorter substrings don't fracture longer markers.
+    for term in sorted({t for t in terms if t}, key=len, reverse=True):
+        morph_rx = ethiopic_morphology_regex(term)
+        # Match full Ethiopic word containing the term (incl. final-fidel inflections like ፈቃድ->ፈቃዱ).
+        pattern = re.compile(
+            rf"(?<!\[\[HL\]\])([\u1200-\u137F]*{morph_rx}[\u1200-\u137F]*)(?!\[\[/HL\]\])"
+        )
+        # Only wrap spans that aren't already inside [[HL]]...[[/HL]].
+        parts = re.split(r"(\[\[HL\]\].*?\[\[/HL\]\])", result, flags=re.DOTALL)
+        for idx in range(0, len(parts), 2):
+            parts[idx] = pattern.sub(r"[[HL]]\1[[/HL]]", parts[idx])
+        result = "".join(parts)
+    return result
 
 # Thread-safe in-memory cache of L2-normalized float32 embeddings (Option A hybrid search).
 _VECTOR_CACHE_LOCK = threading.Lock()
@@ -125,14 +225,80 @@ def init_db() -> None:
                         content TEXT NOT NULL,
                         search_vector TSVECTOR GENERATED ALWAYS AS (
                             to_tsvector('english', content)
+                        ) STORED,
+                        search_vector_simple TSVECTOR GENERATED ALWAYS AS (
+                            to_tsvector(
+                                'simple',
+                                replace(
+                                    replace(
+                                        replace(
+                                            replace(
+                                                replace(
+                                                    replace(
+                                                        replace(
+                                                            replace(content, '።', ' '),
+                                                            '፣', ' '
+                                                        ),
+                                                        '፤', ' '
+                                                    ),
+                                                    '፥', ' '
+                                                ),
+                                                '፦', ' '
+                                            ),
+                                            '፧', ' '
+                                        ),
+                                        '፨', ' '
+                                    ),
+                                    '፡', ' '
+                                )
+                            )
                         ) STORED
                     );
+                    """
+                )
+                # Idempotent migration for existing databases created before Amharic support.
+                cur.execute(
+                    """
+                    ALTER TABLE chunks
+                    ADD COLUMN IF NOT EXISTS search_vector_simple TSVECTOR GENERATED ALWAYS AS (
+                        to_tsvector(
+                            'simple',
+                            replace(
+                                replace(
+                                    replace(
+                                        replace(
+                                            replace(
+                                                replace(
+                                                    replace(
+                                                        replace(content, '።', ' '),
+                                                        '፣', ' '
+                                                    ),
+                                                    '፤', ' '
+                                                ),
+                                                '፥', ' '
+                                            ),
+                                            '፦', ' '
+                                        ),
+                                        '፧', ' '
+                                    ),
+                                    '፨', ' '
+                                ),
+                                '፡', ' '
+                            )
+                        )
+                    ) STORED;
                     """
                 )
                 cur.execute(
                     """
                     CREATE INDEX IF NOT EXISTS idx_chunks_search_vector
                     ON chunks USING GIN (search_vector);
+                    """
+                )
+                cur.execute(
+                    """
+                    CREATE INDEX IF NOT EXISTS idx_chunks_search_vector_simple
+                    ON chunks USING GIN (search_vector_simple);
                     """
                 )
                 cur.execute(
@@ -361,6 +527,147 @@ def delete_document(document_id: int) -> bool:
     return deleted
 
 
+def _search_chunks_bilingual(
+    cleaned_query: str,
+    amharic_terms: list[str],
+    english_query: str,
+    limit: int,
+    document_id: Optional[int],
+    filter_weak_matches: bool,
+) -> list[dict[str, Any]]:
+    """Search Amharic and mixed Amharic+English content cleanly.
+
+    Combines:
+    - PostgreSQL 'english' FTS for Latin tokens (stemming & stop words)
+    - PostgreSQL 'simple' FTS for exact Ethiopic tokens (Ethiopic punctuation stripped)
+    - Parameterized ILIKE substring match for Amharic terms so morphological forms
+      (e.g. 'ቤት' matching 'ቤቶች' / 'ከቤቱ', 'ፈቃድ' matching 'ፈቃዱ') are found.
+    """
+    params: dict[str, Any] = {
+        "english_query": english_query,
+        "simple_query": " ".join(amharic_terms),
+        "document_id": document_id,
+        "limit": int(limit),
+    }
+
+    match_clauses: list[str] = []
+    hit_sum_parts: list[str] = []
+
+    if english_query:
+        match_clauses.append("(pq.tsq_en IS NOT NULL AND c.search_vector @@ pq.tsq_en)")
+        hit_sum_parts.append(
+            """
+            COALESCE((
+                SELECT COUNT(*)::integer
+                FROM unnest(string_to_array(pq.tsq_en_and::text, ' & ')) AS tok
+                WHERE tok <> '' AND c.search_vector @@ tok::tsquery
+            ), 0)
+            """
+        )
+
+    if amharic_terms:
+        match_clauses.append("(pq.tsq_simple IS NOT NULL AND c.search_vector_simple @@ pq.tsq_simple)")
+        for idx, term in enumerate(amharic_terms):
+            pkey = f"am_rx_{idx}"
+            params[pkey] = ethiopic_morphology_regex(term)
+            match_clauses.append(f"c.content ~ %({pkey})s::text")
+            hit_sum_parts.append(
+                f"(CASE WHEN c.content ~ %({pkey})s::text THEN 1 ELSE 0 END)"
+            )
+
+    if not match_clauses:
+        return []
+
+    where_match = " OR ".join(match_clauses)
+    matched_terms_expr = " + ".join(hit_sum_parts) if hit_sum_parts else "0"
+
+    sql = f"""
+        WITH parsed_query AS (
+            SELECT
+                plainto_tsquery('english', %(english_query)s::text) AS tsq_en_and,
+                NULLIF(
+                    replace(plainto_tsquery('english', %(english_query)s::text)::text, ' & ', ' | '),
+                    ''
+                )::tsquery AS tsq_en,
+                NULLIF(
+                    replace(plainto_tsquery('simple', %(simple_query)s::text)::text, ' & ', ' | '),
+                    ''
+                )::tsquery AS tsq_simple
+        )
+        SELECT
+            c.id,
+            c.document_id,
+            d.filename,
+            d.file_type,
+            c.page_number,
+            c.chunk_index,
+            c.content,
+            CASE
+                WHEN pq.tsq_en IS NOT NULL AND c.search_vector @@ pq.tsq_en THEN
+                    ts_headline(
+                        'english',
+                        c.content,
+                        pq.tsq_en,
+                        'StartSel=[[HL]], StopSel=[[/HL]], HighlightAll=true'
+                    )
+                ELSE c.content
+            END AS highlighted_content,
+            (
+                CASE WHEN pq.tsq_en IS NOT NULL THEN ts_rank_cd(c.search_vector, pq.tsq_en, 1) ELSE 0.0 END
+                + CASE WHEN pq.tsq_simple IS NOT NULL THEN ts_rank_cd(c.search_vector_simple, pq.tsq_simple, 1) ELSE 0.0 END
+            ) AS score,
+            ({matched_terms_expr})::integer AS matched_terms
+        FROM chunks c
+        JOIN documents d ON d.id = c.document_id
+        CROSS JOIN parsed_query pq
+        WHERE ({where_match})
+          AND (%(document_id)s::integer IS NULL OR c.document_id = %(document_id)s::integer)
+        ORDER BY matched_terms DESC, score DESC, d.filename ASC, c.page_number ASC, c.chunk_index ASC
+        LIMIT %(limit)s::integer;
+    """
+
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(sql, params)
+            rows = cur.fetchall()
+
+    results: list[dict[str, Any]] = []
+    for row in rows:
+        highlighted = _highlight_ethiopic_terms(row["highlighted_content"], amharic_terms)
+        snippet, is_truncated = extract_best_snippet(highlighted, query=cleaned_query)
+        matched_count = int(row["matched_terms"])
+        # Ensure pure substring Amharic matches still report a positive relevance score.
+        score = float(row["score"])
+        if score == 0.0 and matched_count > 0:
+            score = round(0.15 * matched_count, 4)
+        results.append(
+            {
+                "chunk_id": int(row["id"]),
+                "document_id": int(row["document_id"]),
+                "filename": row["filename"],
+                "file_type": row["file_type"],
+                "page_number": int(row["page_number"]),
+                "chunk_index": int(row["chunk_index"]),
+                "content": row["content"],
+                "highlighted_content": highlighted,
+                "snippet": snippet,
+                "is_truncated": is_truncated,
+                "matched_terms": matched_count,
+                "score": score,
+            }
+        )
+
+    if filter_weak_matches and len(results) > 1:
+        best_hits = results[0]["matched_terms"]
+        if best_hits >= 2:
+            min_hits = max(2, best_hits - 1)
+            filtered = [item for item in results if item["matched_terms"] >= min_hits]
+            if filtered:
+                results = filtered
+
+    return results
+
+
 def search_chunks_keyword(
     query: str,
     limit: int = config.SEARCH_TOP_K,
@@ -370,13 +677,25 @@ def search_chunks_keyword(
 ) -> list[dict[str, Any]]:
     """Run OR-based, stemmed PostgreSQL FTS ranked by matched term coverage + proximity.
 
-    When `filter_weak_matches=True` (used in multi-doc AI/RAG mode), weak 1-term
-    accidental overlaps from unrelated documents are dropped whenever stronger
-    multi-term matches exist so answers stay strictly grounded in the right doc.
+    Automatically switches to bilingual Amharic + English search when the query
+    contains Ethiopic (አማርኛ) characters. When `filter_weak_matches=True`, weak
+    1-term accidental overlaps from unrelated documents are dropped when stronger
+    multi-term matches exist.
     """
     cleaned_query = (query or "").strip()
     if not cleaned_query or limit <= 0:
         return []
+
+    if contains_ethiopic(cleaned_query):
+        amharic_terms, english_query = _split_bilingual_query(cleaned_query)
+        return _search_chunks_bilingual(
+            cleaned_query=cleaned_query,
+            amharic_terms=amharic_terms,
+            english_query=english_query,
+            limit=limit,
+            document_id=document_id,
+            filter_weak_matches=filter_weak_matches,
+        )
 
     sql = """
         WITH parsed_query AS (
@@ -475,13 +794,16 @@ def search_chunks_keyword(
     return results
 
 
-_EMAIL_QUERY_RE = re.compile(r"\b(?:e-?mail|emial|mail|gmail)\b", re.IGNORECASE)
+_EMAIL_QUERY_RE = re.compile(
+    r"(?:\b(?:e-?mail|emial|mail|gmail)\b|ኢሜይል|ኢሜል|ሜይል|ኢሜይሉ|ኢሜይሏ)",
+    re.IGNORECASE,
+)
 _PHONE_QUERY_RE = re.compile(
-    r"\b(?:phone|phoen|fone|number|numbers|num|tel|telephone|mobile|cell|call|whatsapp|contact)\b",
+    r"(?:\b(?:phone|phoen|fone|number|numbers|num|tel|telephone|mobile|cell|call|whatsapp|contact)\b|ስልክ|ስልኩ|ስልኳ|ቁጥር|ቁጥሩ|ቁጥሯ|ሞባይል|ቴሌፎን|አድራሻ|መገኛ|ኮንታክት)",
     re.IGNORECASE,
 )
 _LINK_QUERY_RE = re.compile(
-    r"\b(?:website|url|link|github|linkedin|portfolio)\b",
+    r"(?:\b(?:website|url|link|github|linkedin|portfolio)\b|ድረ-ገጽ|ድረገጽ|ሊንክ|ጊትሃብ|ሊንክድኢን)",
     re.IGNORECASE,
 )
 

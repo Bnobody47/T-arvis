@@ -1021,3 +1021,136 @@ def test_option_a_hybrid_search_bytea_cache_rrf_and_isolation(
         with conn.cursor() as cur:
             cur.execute("SELECT extname FROM pg_extension WHERE extname = 'vector';")
             assert cur.fetchone() is None
+
+
+def test_amharic_and_mixed_english_amharic_pipeline(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. Verify Ethiopic sentence terminator (።) chunking & snippet extraction
+    am_text = (
+        "የድርጅቱ መግቢያ መረጃ እዚህ ተቀምጧል። "
+        "ሁሉም ቋሚ ሰራተኞች በዓመት 16 ቀናት የ[[HL]]ዓመት[[/HL]] [[HL]]ፈቃድ[[/HL]] ያገኛሉ። "
+        "የቢሮ ሰዓት ከጠዋቱ 3 ሰዓት ይጀምራል።"
+    )
+    am_snippet, am_trunc = extract_best_snippet(am_text, query="ስንት ቀናት ዓመት ፈቃድ")
+    assert am_trunc is True
+    assert "16 ቀናት" in am_snippet
+    assert "የቢሮ ሰዓት" not in am_snippet
+
+    long_am = " ".join(
+        [f"ዓረፍተ ነገር {i} ስለ ግንባታ እና ኮንክሪት ጥራት ይገልጻል።" for i in range(1, 40)]
+    )
+    am_chunks = chunk_text(long_am, chunk_size=400, chunk_overlap=60)
+    assert len(am_chunks) >= 3
+    assert all(ch.endswith("።") for ch in am_chunks[:-1])
+
+    # 2. Verify search_vector_simple generated column & GIN index exist
+    with db.get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT data_type, is_generated
+                FROM information_schema.columns
+                WHERE table_schema = 'public'
+                  AND table_name = 'chunks'
+                  AND column_name = 'search_vector_simple';
+                """
+            )
+            col = cur.fetchone()
+            assert col is not None
+            assert col["data_type"] == "tsvector"
+            assert col["is_generated"] == "ALWAYS"
+
+    # 3. Upload a mixed Amharic + English Construction .docx and an Amharic Workers .docx
+    am_construction_docx = _build_docx_bytes(
+        "<w:p><w:r><w:t>የግንባታ መመሪያ። የኮንክሪት መሰረት (concrete slab) ቢያንስ 28 ቀናት መድረቅ አለበት።</w:t></w:r></w:p>"
+    )
+    am_workers_docx = _build_docx_bytes(
+        "<w:p><w:r><w:t>በአምላክ አዳነ | +251 940819290 | beamlak@example.com</w:t></w:r></w:p>"
+        "<w:p><w:r><w:t>የሰራተኞች የዓመት ፈቃዱ 16 ቀናት ነው። ቤቶች እና ቢሮዎች በጠዋት ይከፈታሉ።</w:t></w:r></w:p>"
+    )
+    assert (
+        client.post(
+            "/upload",
+            files={
+                "file": (
+                    "Construction_AM.docx",
+                    io.BytesIO(am_construction_docx),
+                    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                )
+            },
+        ).status_code
+        == 201
+    )
+    assert (
+        client.post(
+            "/upload",
+            files={
+                "file": (
+                    "Workers_AM.docx",
+                    io.BytesIO(am_workers_docx),
+                    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                )
+            },
+        ).status_code
+        == 201
+    )
+
+    # 4. Amharic morphological substring match: 'ፈቃድ' matches 'ፈቃዱ', 'ቤት' matches 'ቤቶች'
+    am_search = client.post("/search", json={"query": "የዓመት ፈቃድ", "use_ai": False})
+    assert am_search.status_code == 200
+    am_hits = am_search.json()["results"]
+    assert len(am_hits) == 1
+    assert am_hits[0]["filename"] == "Workers_AM.docx"
+    assert "[[HL]]ፈቃዱ[[/HL]]" in am_hits[0]["highlighted_content"]
+
+    # 5. Mixed Amharic + English query highlights BOTH scripts & isolates Construction doc
+    mixed = client.post("/search", json={"query": "የኮንክሪት concrete slab", "use_ai": False})
+    assert mixed.status_code == 200
+    m_hits = mixed.json()["results"]
+    assert len(m_hits) == 1
+    assert m_hits[0]["filename"] == "Construction_AM.docx"
+    assert "[[HL]]concrete[[/HL]]" in m_hits[0]["highlighted_content"]
+    assert "[[HL]]slab[[/HL]]" in m_hits[0]["highlighted_content"]
+    assert "[[HL]]የኮንክሪት[[/HL]]" in m_hits[0]["highlighted_content"]
+
+    # 6. Amharic contact queries return instant natural Amharic answers
+    am_cv_passages = [
+        {
+            "filename": "Workers_AM.docx",
+            "page_number": 1,
+            "chunk_index": 0,
+            "content": "በአምላክ አዳነ | +251 940819290 | beamlak@example.com",
+        }
+    ]
+    am_ans = fact_extractor.try_direct_contact_answer(
+        "ስሙ እና ስልክ ቁጥሩ ምንድን ነው?", am_cv_passages
+    )
+    assert am_ans == "ስሙ በአምላክ አዳነ ነው፣ ስልክ ቁጥሩ +251 940819290 ነው [Workers_AM.docx, Page 1]።"
+
+    am_email_ans = fact_extractor.try_direct_contact_answer("ኢሜይሉ", am_cv_passages)
+    assert am_email_ans == "ኢሜይሉ beamlak@example.com ነው [Workers_AM.docx, Page 1]።"
+
+    # Mixed English + Amharic contact query works too
+    api_am_contact = client.post(
+        "/search",
+        json={"query": "ስሙ እና ስልክ ቁጥሩ", "use_ai": True},
+    )
+    assert api_am_contact.status_code == 200
+    assert api_am_contact.json()["answer_source"] == "direct"
+    assert "በአምላክ አዳነ" in api_am_contact.json()["answer"]
+    assert "+251 940819290" in api_am_contact.json()["answer"]
+
+    # Ensure unhelpful Amharic replies are stripped from Ollama history
+    _url, body = ai_service._build_chat_request(
+        "ቀጣይ ጥያቄ",
+        am_cv_passages,
+        history=[
+            {"role": "user", "content": "ኢሜይል?"},
+            {"role": "assistant", "content": "ኢሜይል በተጫኑት ሰነዶች ውስጥ አልተገኘም።"},
+            {"role": "user", "content": "ስም?"},
+            {"role": "assistant", "content": "ስሙ በአምላክ አዳነ ነው።"},
+        ],
+    )
+    assert [m["role"] for m in body["messages"]] == ["system", "user", "assistant", "user"]
+    assert "በአምላክ አዳነ" in body["messages"][2]["content"]

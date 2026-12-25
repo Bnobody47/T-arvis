@@ -16,7 +16,7 @@ const HL_END = "[[/HL]]";
 const STARTER_PROMPTS = [
   "Summarize the key details in my documents",
   "What is the name, email, or phone number?",
-  "What projects, skills, or rules are mentioned?",
+  "ስሙ እና ስልክ ቁጥሩ ምንድን ነው?",
 ];
 
 function CopyIcon() {
@@ -1252,6 +1252,7 @@ export default function HomePage() {
                 </p>
                 <div className="cap-tags">
                   <span className="cap-tag">PDF · DOCX · DOC</span>
+                  <span className="cap-tag is-cyan">English &amp; አማርኛ</span>
                   {hybridEnabled && (
                     <span className="cap-tag is-violet">
                       FTS + Semantic RRF
@@ -1260,9 +1261,6 @@ export default function HomePage() {
                   <span className="cap-tag is-emerald">
                     Instant Contact Match
                   </span>
-                  {searchMode === "ai" && (
-                    <span className="cap-tag is-cyan">Live Streaming</span>
-                  )}
                 </div>
                 {documents.length > 0 && (
                   <div className="starter-chips">
@@ -1537,8 +1535,8 @@ export default function HomePage() {
                 aria-label="Ask a question about your PDFs"
                 placeholder={
                   messages.length > 0
-                    ? "Ask a follow-up question…"
-                    : "Ask a question about your PDFs…"
+                    ? "Ask a follow-up in English or አማርኛ…"
+                    : "Ask in English or አማርኛ (e.g., ስሙ እና ስልክ ቁጥሩ / summary)…"
                 }
                 value={draft}
                 onChange={(event) => setDraft(event.target.value)}

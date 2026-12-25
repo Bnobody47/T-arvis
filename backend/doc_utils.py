@@ -474,11 +474,14 @@ def _light_stem(token: str) -> str:
     return token
 
 
+_DOC_TOKEN_RE = re.compile(r"[a-zA-Z0-9\u1200-\u137F]{2,}")
+
+
 def infer_document_id_from_query(
     query: str,
     documents: list[dict],
 ) -> int | None:
-    """Detect when a query explicitly names one uploaded document (e.g., 'workers doc').
+    """Detect when a query explicitly names one uploaded document (English or Amharic).
 
     Returns that document's ID only when the filename stem uniquely matches
     exactly one document in the knowledge base.
@@ -486,22 +489,27 @@ def infer_document_id_from_query(
     if not query or len(documents) < 2:
         return None
 
-    query_tokens = {
-        _light_stem(tok.lower())
-        for tok in re.findall(r"[a-zA-Z0-9]{4,}", query)
-        if tok.lower() not in _SAFE_DOC_FILENAME_STOP_WORDS
-    }
+    def _tokens(text: str) -> set[str]:
+        out: set[str] = set()
+        for raw in _DOC_TOKEN_RE.findall(text):
+            low = raw.lower()
+            if low in _SAFE_DOC_FILENAME_STOP_WORDS:
+                continue
+            # Keep Ethiopic tokens >= 2 chars and Latin tokens >= 4 chars.
+            if any("\u1200" <= ch <= "\u137F" for ch in low):
+                out.add(low)
+            elif len(low) >= 4:
+                out.add(_light_stem(low))
+        return out
+
+    query_tokens = _tokens(query)
     if not query_tokens:
         return None
 
     matched_ids: list[int] = []
     for doc in documents:
         stem = Path(str(doc.get("filename") or "")).stem
-        stem_tokens = {
-            _light_stem(tok.lower())
-            for tok in re.findall(r"[a-zA-Z0-9]{4,}", stem)
-            if tok.lower() not in _SAFE_DOC_FILENAME_STOP_WORDS
-        }
+        stem_tokens = _tokens(stem)
         if stem_tokens and (query_tokens & stem_tokens):
             matched_ids.append(int(doc["id"]))
 

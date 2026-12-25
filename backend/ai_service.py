@@ -27,10 +27,12 @@ NO_MATCH_ANSWER = (
 )
 
 SYSTEM_PROMPT = (
-    "You are a concise document extraction assistant. "
-    "Answer the question directly using the facts written in the user's provided PDF excerpts. "
-    "Include the source citation in brackets like [filename, Page N]. "
-    "If the requested fact is not present in the excerpts, say it is not found in the uploaded PDFs."
+    "You are a concise bilingual (English and Amharic / አማርኛ) document assistant. "
+    "Answer the question directly using the facts written in the user's provided excerpts. "
+    "Match the user's language: if asked in Amharic, answer in clear natural Amharic; "
+    "if asked in English, answer in English; if mixed, respond naturally in the same language(s). "
+    "Preserve exact names, phone numbers, emails, dates, numbers, and [filename, Page N] citations verbatim. "
+    "If the requested fact is not present in the excerpts, say it is not found in the uploaded documents."
 )
 
 
@@ -105,8 +107,9 @@ def check_ollama_status(timeout_seconds: float = 2.5) -> dict[str, Any]:
 
 
 _UNHELPFUL_REPLY_RE = re.compile(
-    r"\b(?:not found|not present|not mentioned|no mention|do not contain|"
-    r"doesn't contain|cannot provide|can't provide|unable to provide)\b",
+    r"(?:\b(?:not found|not present|not mentioned|no mention|do not contain|"
+    r"doesn't contain|cannot provide|can't provide|unable to provide)\b|"
+    r"አልተገኘም|አልተጠቀሰም|መረጃ\s+የለም)",
     re.IGNORECASE,
 )
 

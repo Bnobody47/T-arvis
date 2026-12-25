@@ -102,7 +102,7 @@ CORS_ORIGINS: list[str] = _parse_origins(os.getenv("CORS_ORIGINS"))
 # inside PostgreSQL + in-memory NumPy cosine similarity + RRF fusion (no pgvector needed).
 ENABLE_HYBRID_SEARCH: bool = _parse_bool("ENABLE_HYBRID_SEARCH", default=True)
 HYBRID_RRF_K: int = _parse_positive_int("HYBRID_RRF_K", 60)
-HYBRID_MIN_SEMANTIC_SCORE: float = _parse_positive_float("HYBRID_MIN_SEMANTIC_SCORE", 0.42)
+HYBRID_MIN_SEMANTIC_SCORE: float = _parse_positive_float("HYBRID_MIN_SEMANTIC_SCORE", 0.36)
 EMBEDDING_BATCH_SIZE: int = _parse_positive_int("EMBEDDING_BATCH_SIZE", 16)
 
 # Optional pgvector opt-in (keep false on Windows without pgvector extension).

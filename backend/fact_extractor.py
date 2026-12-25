@@ -12,7 +12,9 @@ from __future__ import annotations
 import re
 from typing import Any
 
-# Common query words & minor typos that still count as a pure contact/identity question.
+from pdf_utils import contains_ethiopic
+
+# Common query words & minor typos (English + Amharic) that still count as pure contact/identity.
 _ALLOWED_FILLER_WORDS: frozenset[str] = frozenset(
     {
         "what",
@@ -108,32 +110,88 @@ _ALLOWED_FILLER_WORDS: frozenset[str] = frozenset(
         "mail",
         "gmail",
         "id",
+        # Amharic filler & contact tokens
+        "ምን",
+        "ምንድን",
+        "ነው",
+        "ናት",
+        "ናቸው",
+        "ማን",
+        "ማነው",
+        "ማናት",
+        "የእሱ",
+        "የእሷ",
+        "የእነሱ",
+        "እሱ",
+        "እሷ",
+        "እነሱ",
+        "እባክህ",
+        "እባክዎ",
+        "ንገረኝ",
+        "ስጠኝ",
+        "አሳየኝ",
+        "እና",
+        "ወይም",
+        "ስለ",
+        "ፋይል",
+        "ሰነድ",
+        "ፒዲኤፍ",
+        "ሲቪ",
+        "የ",
+        "ሙሉ",
+        "ስም",
+        "ስሙ",
+        "ስሟ",
+        "ስማቸው",
+        "ስልክ",
+        "ስልኩ",
+        "ስልኳ",
+        "ስልካቸው",
+        "ቁጥር",
+        "ቁጥሩ",
+        "ቁጥሯ",
+        "ቁጥራቸው",
+        "ሞባይል",
+        "ቴሌፎን",
+        "ኢሜይል",
+        "ኢሜይሉ",
+        "ኢሜይሏ",
+        "ኢሜል",
+        "ኢሜሉ",
+        "ሜይል",
+        "አድራሻ",
+        "መገኛ",
+        "መረጃ",
+        "ኮንታክት",
     }
 )
 
-_TOKEN_RE = re.compile(r"[a-zA-Z0-9'-]+")
-_EMAIL_QUERY_RE = re.compile(r"\b(?:e-?mail|emial|mail|gmail)\b", re.IGNORECASE)
+_TOKEN_RE = re.compile(r"[a-zA-Z0-9'\-\u1200-\u137F]+")
+_EMAIL_QUERY_RE = re.compile(
+    r"(?:\b(?:e-?mail|emial|mail|gmail)\b|ኢሜይል|ኢሜይሉ|ኢሜይሏ|ኢሜል|ኢሜሉ|ሜይል)",
+    re.IGNORECASE,
+)
 _PHONE_QUERY_RE = re.compile(
-    r"\b(?:phone|phoen|fone|tel|telephone|mobile|cell|whatsapp|number|numbers|num)\b",
+    r"(?:\b(?:phone|phoen|fone|tel|telephone|mobile|cell|whatsapp|number|numbers|num)\b|ስልክ|ስልኩ|ስልኳ|ስልካቸው|ቁጥር|ቁጥሩ|ቁጥሯ|ቁጥራቸው|ሞባይል|ቴሌፎን)",
     re.IGNORECASE,
 )
 _NAME_QUERY_RE = re.compile(
-    r"\b(?:full\s+name|names?|who\s+is\s+(?:he|she|this|the\s+candidate|the\s+person))\b",
+    r"(?:\b(?:full\s+name|names?|who\s+is\s+(?:he|she|this|the\s+candidate|the\s+person))\b|ሙሉ\s+ስም|ስም|ስሙ|ስሟ|ስማቸው|ማን\s+ነው|ማን\s+ናት|ማነው|ማናት)",
     re.IGNORECASE,
 )
 _CONTACT_ALL_RE = re.compile(
-    r"\bcontact(?:\s+info(?:rmation)?|\s+details?)?\b",
+    r"(?:\bcontact(?:\s+info(?:rmation)?|\s+details?)?\b|የመገኛ\s+መረጃ|መገኛ|አድራሻ|ኮንታክት)",
     re.IGNORECASE,
 )
 
-# Content extraction patterns
+# Content extraction patterns (Latin + Ethiopic name labels)
 _EMAIL_CONTENT_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 _PHONE_CONTENT_RE = re.compile(
     r"(?<![A-Za-z0-9])(?:\+?\d{1,3}[\s.-]?)?(?:\(?\d{2,4}\)?[\s.-]?)\d{3,4}[\s.-]?\d{3,4}(?![A-Za-z0-9])"
 )
 _YEAR_RANGE_RE = re.compile(r"^(?:19|20)\d{2}\s*[–—-]\s*(?:19|20)\d{2}$")
 _EXPLICIT_NAME_RE = re.compile(
-    r"(?:^|\n|\|)\s*(?:full\s+)?name\s*[:\-]\s*([A-Za-z][A-Za-z'-]+(?:\s+[A-Za-z][A-Za-z'-]+){1,3})",
+    r"(?:^|\n|\||።|፣)\s*(?:(?:full\s+)?name|ሙሉ\s+ስም|ስም)\s*[:\-፡]\s*([A-Za-z\u1200-\u137F][A-Za-z\u1200-\u137F'\-]+(?:\s+[A-Za-z\u1200-\u137F][A-Za-z\u1200-\u137F'\-]+){1,3})",
     re.IGNORECASE,
 )
 
@@ -233,6 +291,18 @@ _NON_NAME_WORDS: frozenset[str] = frozenset(
         "notice",
         "memorandum",
         "proposal",
+        # Amharic non-person document header words
+        "መመሪያ",
+        "ፖሊሲ",
+        "ውል",
+        "ደረሰኝ",
+        "ሪፖርት",
+        "ማንዋል",
+        "ማጠቃለያ",
+        "የሰራተኞች",
+        "የስራ",
+        "ሰነድ",
+        "ግንባታ",
     }
 )
 
@@ -314,13 +384,13 @@ def _extract_name_from_text(text: str, *, is_opening_chunk: bool) -> str | None:
     if not is_opening_chunk:
         return None
 
-    # Inspect the very start of the opening chunk (before '|', newline, comma, or title words).
-    head = re.split(r"[\n|•–—,]", text.strip(), maxsplit=1)[0].strip()
+    # Inspect the very start of the opening chunk (before '|', newline, comma, ።, or title words).
+    head = re.split(r"[\n|•–—,።፣]", text.strip(), maxsplit=1)[0].strip()
     raw_words = head.split()
     name_words: list[str] = []
 
     for word in raw_words[:6]:
-        clean = word.strip(".,:;()[]{}")
+        clean = word.strip(".,:;()[]{}፡")
         lower = clean.lower()
         if not clean:
             continue
@@ -328,17 +398,22 @@ def _extract_name_from_text(text: str, *, is_opening_chunk: bool) -> str | None:
             break
         if any(ch.isdigit() for ch in clean) or "@" in clean:
             break
-        if not re.fullmatch(r"[A-Za-z][A-Za-z'-]*", clean):
+        if not re.fullmatch(r"[A-Za-z\u1200-\u137F][A-Za-z\u1200-\u137F'-]*", clean):
             break
         if lower in _NON_NAME_WORDS:
             return None
-        # For normal mixed-case text, stop on lowercase connectors like "with", "of", "the".
-        if not head.isupper() and clean[0].islower():
+        # For normal mixed-case Latin text, stop on lowercase connectors like "with", "of", "the".
+        if (
+            not contains_ethiopic(clean)
+            and not head.isupper()
+            and clean[0].islower()
+        ):
             break
         name_words.append(clean)
 
     if 2 <= len(name_words) <= 4:
-        return _format_name_casing(" ".join(name_words))
+        joined = " ".join(name_words)
+        return joined if contains_ethiopic(joined) else _format_name_casing(joined)
     return None
 
 
@@ -465,12 +540,49 @@ def _join_values(values: list[str]) -> str:
     return ", ".join(values[:-1]) + f", and {values[-1]}"
 
 
+def _format_amharic_contact_answer(
+    requested_fields: list[str],
+    facts: dict[str, Any],
+) -> str:
+    clauses: list[str] = []
+    any_found = False
+
+    for field in requested_fields:
+        if field == "name":
+            if facts["name"]:
+                any_found = True
+                clauses.append(f"ስሙ {facts['name']} ነው")
+            else:
+                clauses.append("ስም በተጫኑት ሰነዶች ውስጥ አልተገኘም")
+        elif field == "phone":
+            if facts["phones"]:
+                any_found = True
+                clauses.append(f"ስልክ ቁጥሩ {', '.join(facts['phones'])} ነው")
+            else:
+                clauses.append("ስልክ ቁጥር በተጫኑት ሰነዶች ውስጥ አልተገኘም")
+        elif field == "email":
+            if facts["emails"]:
+                any_found = True
+                clauses.append(f"ኢሜይሉ {', '.join(facts['emails'])} ነው")
+            else:
+                clauses.append("ኢሜይል በተጫኑት ሰነዶች ውስጥ አልተገኘም")
+
+    body = "፣ ".join(clauses)
+    if any_found and facts["citations"]:
+        cite_text = ", ".join(f"{fname}, Page {page}" for fname, page in facts["citations"])
+        return f"{body} [{cite_text}]።"
+    return f"{body}።"
+
+
 def format_contact_answer(
     query: str,
     requested_fields: list[str],
     facts: dict[str, Any],
 ) -> str:
-    """Format a natural, direct sentence matching the user's phrasing and pronoun."""
+    """Format a natural, direct sentence matching the user's language and pronoun."""
+    if contains_ethiopic(query):
+        return _format_amharic_contact_answer(requested_fields, facts)
+
     pron = _detect_possessive(query)
     clauses: list[str] = []
     any_found = False
