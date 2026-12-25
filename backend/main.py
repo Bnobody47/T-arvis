@@ -49,12 +49,25 @@ class SearchRequest(BaseModel):
     )
     use_ai: Optional[bool] = Field(
         default=None,
-        description="Override SEARCH_MODE per request (true = FTS + Ollama answer, false = keyword only).",
+        description="Override SEARCH_MODE per request (true = hybrid + Ollama answer, false = keyword only).",
     )
     history: Optional[list[ChatMessage]] = Field(
         default=None,
         description="Optional recent chat messages for multi-turn follow-up questions in AI mode.",
     )
+    conversation_id: Optional[int] = Field(
+        default=None,
+        description="Optional saved conversation ID to persist user and assistant messages.",
+    )
+    skip_save_user: bool = Field(
+        default=False,
+        description="When regenerating the last answer, skip duplicating the user message.",
+    )
+
+
+class CreateConversationRequest(BaseModel):
+    title: Optional[str] = Field(default="New chat", max_length=80)
+    document_id: Optional[int] = None
 
 
 async def _read_upload_with_limit(file: UploadFile, max_size_bytes: int) -> bytes:
@@ -174,7 +187,7 @@ def get_documents() -> dict[str, list[dict[str, Any]]]:
 
 @app.delete("/documents/{document_id}")
 def remove_document(document_id: int) -> dict[str, Any]:
-    """Delete an uploaded PDF and cascade-delete all of its chunks."""
+    """Delete an uploaded document and cascade-delete all of its chunks."""
     deleted = db.delete_document(document_id)
     if not deleted:
         raise HTTPException(
@@ -182,6 +195,44 @@ def remove_document(document_id: int) -> dict[str, Any]:
             detail="Document not found.",
         )
     return {"deleted": True, "id": document_id}
+
+
+@app.get("/conversations")
+def get_conversations() -> dict[str, list[dict[str, Any]]]:
+    """List saved chat threads newest first."""
+    return {"conversations": db.list_conversations()}
+
+
+@app.post("/conversations", status_code=status.HTTP_201_CREATED)
+def new_conversation(payload: Optional[CreateConversationRequest] = None) -> dict[str, Any]:
+    """Create a new persistent chat thread."""
+    title = payload.title if payload and payload.title else "New chat"
+    doc_id = payload.document_id if payload else None
+    return {"conversation": db.create_conversation(title=title, document_id=doc_id)}
+
+
+@app.get("/conversations/{conversation_id}")
+def get_conversation(conversation_id: int) -> dict[str, Any]:
+    """Return a saved conversation and its ordered message history."""
+    conv = db.get_conversation_with_messages(conversation_id)
+    if conv is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Conversation not found.",
+        )
+    return conv
+
+
+@app.delete("/conversations/{conversation_id}")
+def remove_conversation(conversation_id: int) -> dict[str, Any]:
+    """Delete a saved chat thread and cascade-delete its messages."""
+    deleted = db.delete_conversation(conversation_id)
+    if not deleted:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Conversation not found.",
+        )
+    return {"deleted": True, "id": conversation_id}
 
 
 @app.post("/upload", status_code=status.HTTP_201_CREATED)
@@ -415,19 +466,24 @@ def search(payload: SearchRequest) -> dict[str, Any]:
 
     top_k = payload.limit if payload.limit is not None else config.SEARCH_TOP_K
     use_ai = payload.use_ai if payload.use_ai is not None else config.is_ai_mode()
+    history_dicts = (
+        [msg.model_dump() for msg in payload.history]
+        if payload.history
+        else None
+    )
+    retrieval_query = (
+        ai_service.rewrite_followup_query(cleaned_query, history_dicts)
+        if use_ai and history_dicts
+        else cleaned_query
+    )
     results, used_fallback_context, _scoped_doc_id, retrieval_mode = _retrieve_passages(
-        cleaned_query=cleaned_query,
+        cleaned_query=retrieval_query,
         top_k=top_k,
         requested_document_id=payload.document_id,
         use_ai=use_ai,
     )
 
     if use_ai:
-        history_dicts = (
-            [msg.model_dump() for msg in payload.history]
-            if payload.history
-            else None
-        )
         response = ai_service.answer_with_ollama(
             query=cleaned_query,
             passages=results,
@@ -449,9 +505,16 @@ def _ndjson_line(payload: dict[str, Any]) -> str:
     return json.dumps(payload, ensure_ascii=False) + "\n"
 
 
+def _make_chat_title(question: str) -> str:
+    clean = " ".join(question.split()).strip()
+    if len(clean) <= 52:
+        return clean
+    return clean[:52].rsplit(" ", 1)[0].strip() + "…"
+
+
 @app.post("/chat/stream")
 def chat_stream(payload: SearchRequest) -> StreamingResponse:
-    """Stream RAG answer tokens as NDJSON right after returning retrieved PDF sources."""
+    """Stream RAG answer tokens as NDJSON right after returning retrieved sources."""
     cleaned_query = payload.query.strip()
     if not cleaned_query:
         raise HTTPException(
@@ -459,19 +522,34 @@ def chat_stream(payload: SearchRequest) -> StreamingResponse:
             detail="Search query cannot be empty.",
         )
 
-    top_k = payload.limit if payload.limit is not None else config.SEARCH_TOP_K
-    use_ai = payload.use_ai if payload.use_ai is not None else config.is_ai_mode()
-    results, used_fallback_context, _scoped_doc_id, retrieval_mode = _retrieve_passages(
-        cleaned_query=cleaned_query,
-        top_k=top_k,
-        requested_document_id=payload.document_id,
-        use_ai=use_ai,
-    )
-
     history_dicts = (
         [msg.model_dump() for msg in payload.history]
         if payload.history
         else None
+    )
+    conv_id = payload.conversation_id
+    if conv_id is not None:
+        existing_conv = db.get_conversation_with_messages(conv_id)
+        if existing_conv is None:
+            conv_id = None
+        else:
+            if not payload.skip_save_user:
+                db.append_message(conv_id, "user", cleaned_query)
+            if existing_conv["title"] == "New chat" and not existing_conv["messages"]:
+                db.update_conversation_title(conv_id, _make_chat_title(cleaned_query))
+
+    top_k = payload.limit if payload.limit is not None else config.SEARCH_TOP_K
+    use_ai = payload.use_ai if payload.use_ai is not None else config.is_ai_mode()
+    retrieval_query = (
+        ai_service.rewrite_followup_query(cleaned_query, history_dicts)
+        if use_ai and history_dicts
+        else cleaned_query
+    )
+    results, used_fallback_context, _scoped_doc_id, retrieval_mode = _retrieve_passages(
+        cleaned_query=retrieval_query,
+        top_k=top_k,
+        requested_document_id=payload.document_id,
+        use_ai=use_ai,
     )
 
     def _event_stream() -> Iterator[str]:
@@ -491,35 +569,68 @@ def chat_stream(payload: SearchRequest) -> StreamingResponse:
                 "model": config.OLLAMA_MODEL if use_ai else None,
                 "answer_source": answer_source,
                 "used_fallback_context": used_fallback_context,
+                "conversation_id": conv_id,
                 "results": results,
             }
         )
 
+        collected_tokens: list[str] = []
+        stream_err: Optional[str] = None
+
         if not use_ai:
+            kw_summary = (
+                f"Found {len(results)} matching {'passage' if len(results) == 1 else 'passages'}."
+                if results
+                else "No matching passages found. Try different keywords."
+            )
+            if conv_id is not None:
+                db.append_message(
+                    conv_id,
+                    "assistant",
+                    kw_summary,
+                    mode="keyword",
+                    sources=results,
+                )
             yield _ndjson_line({"type": "done"})
             return
 
         if not results:
+            collected_tokens.append(ai_service.NO_MATCH_ANSWER)
             yield _ndjson_line({"type": "token", "text": ai_service.NO_MATCH_ANSWER})
-            yield _ndjson_line({"type": "done"})
-            return
-
-        if direct_answer is not None:
+        elif direct_answer is not None:
+            collected_tokens.append(direct_answer)
             yield _ndjson_line({"type": "token", "text": direct_answer})
-            yield _ndjson_line({"type": "done"})
-            return
+        else:
+            try:
+                for token in ai_service.stream_answer(
+                    query=cleaned_query,
+                    passages=results,
+                    history=history_dicts,
+                ):
+                    collected_tokens.append(token)
+                    yield _ndjson_line({"type": "token", "text": token})
+            except ai_service.OllamaError as exc:
+                stream_err = str(exc)
+                yield _ndjson_line({"type": "error", "error": stream_err})
 
-        try:
-            for token in ai_service.stream_answer(
-                query=cleaned_query,
-                passages=results,
-                history=history_dicts,
-            ):
-                yield _ndjson_line({"type": "token", "text": token})
-        except ai_service.OllamaError as exc:
-            yield _ndjson_line({"type": "error", "error": str(exc)})
-        finally:
-            yield _ndjson_line({"type": "done"})
+        if conv_id is not None:
+            final_text = "".join(collected_tokens).strip()
+            if not final_text:
+                final_text = (
+                    "Could not generate an answer right now — here are the matching passages."
+                    if results
+                    else (stream_err or ai_service.NO_MATCH_ANSWER)
+                )
+            db.append_message(
+                conv_id,
+                "assistant",
+                final_text,
+                mode="ai",
+                sources=results,
+                ai_error=stream_err,
+            )
+
+        yield _ndjson_line({"type": "done"})
 
     return StreamingResponse(
         _event_stream(),

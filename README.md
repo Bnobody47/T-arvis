@@ -110,7 +110,17 @@ python reset_db.py --yes
 
 ## Running the App
 
-### 1. Start the FastAPI backend
+### Quick Start (Windows PowerShell — one command)
+
+```powershell
+.\start.ps1
+```
+
+This starts PostgreSQL (`5433`), Ollama (`11434`, if installed), FastAPI (`8000`), and Next.js (`3000`), then opens http://127.0.0.1:3000.
+
+### Manual Start
+
+#### 1. Start the FastAPI backend
 
 ```bash
 cd backend

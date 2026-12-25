@@ -9,7 +9,7 @@ from __future__ import annotations
 import hashlib
 import re
 from pathlib import PurePath
-from typing import Final
+from typing import Any, Final
 
 import fitz  # PyMuPDF
 
@@ -190,14 +190,22 @@ def normalize_page_text(raw_text: str) -> str:
         if not current_lines:
             return
         merged = current_lines[0]
+        prev_line = current_lines[0]
         for line in current_lines[1:]:
-            if _BULLET_LINE_RE.match(line) or _SENTENCE_END_RE.search(merged):
-                merged = f"{merged}\n{line}" if _BULLET_LINE_RE.match(line) else f"{merged} {line}"
+            if (
+                _BULLET_LINE_RE.match(line)
+                or _is_standalone_heading(prev_line)
+                or _is_standalone_heading(line)
+            ):
+                merged = f"{merged}\n{line}"
+            elif _SENTENCE_END_RE.search(merged):
+                merged = f"{merged} {line}"
             elif merged.endswith("-") and len(merged) >= 2 and merged[-2].isalpha() and line[0].islower():
                 # Rejoin simple hyphenated line breaks produced by PDF layout.
                 merged = merged[:-1] + line
             else:
                 merged = f"{merged} {line}"
+            prev_line = line
         paragraphs.append(merged.strip())
         current_lines.clear()
 
@@ -317,17 +325,164 @@ def chunk_text(
     return chunks
 
 
+_STANDALONE_PAGE_NUM_RE = re.compile(
+    r"^[\s\-–—\[\](]*(?:page\s*)?\d+(?:\s*(?:of|/)\s*\d+)?[\s\-–—\[\])]*$",
+    re.IGNORECASE,
+)
+_NUMBERED_HEADING_RE = re.compile(
+    r"^(?:\d+(?:\.\d+){1,3}\.?|\d+)\s+[A-Z\u1200-\u137F][^.?!።፧]{1,70}$"
+)
+
+
+def _is_standalone_heading(line: str) -> bool:
+    """Return True if a single PDF line looks like a standalone section heading."""
+    stripped = line.strip()
+    if not (3 <= len(stripped) <= 72):
+        return False
+    if "|" in stripped or "@" in stripped:
+        return False
+    if _NUMBERED_HEADING_RE.match(stripped) and not _BULLET_LINE_RE.match(stripped):
+        return True
+    letters = [ch for ch in stripped if ch.isalpha()]
+    if (
+        letters
+        and stripped.isupper()
+        and len(stripped.split()) <= 7
+        and not stripped.endswith((".", "?", "!"))
+    ):
+        return True
+    if stripped.endswith(":") and len(stripped.split()) <= 6:
+        return True
+    return False
+
+
+def _extract_page_text_with_tables(page: fitz.Page) -> str:
+    """Extract PDF page text keeping detected tables as pipe-delimited rows in order."""
+    detected_tables: list[Any] = []
+    if hasattr(page, "find_tables"):
+        try:
+            finder = page.find_tables()
+            if finder and finder.tables:
+                detected_tables = [t for t in finder.tables if getattr(t, "bbox", None)]
+        except Exception:
+            detected_tables = []
+
+    if not detected_tables:
+        return page.get_text("text")
+
+    items: list[tuple[float, str]] = []
+    table_rects = [fitz.Rect(t.bbox) for t in detected_tables]
+
+    # Collect body text blocks that do not overlap detected tables.
+    try:
+        blocks = page.get_text("blocks")
+    except Exception:
+        return page.get_text("text")
+
+    for block in blocks:
+        # block = (x0, y0, x1, y1, text, block_no, block_type)
+        if len(block) < 7 or block[6] != 0:
+            continue
+        b_rect = fitz.Rect(block[:4])
+        if any(b_rect.intersects(t_rect) and (b_rect & t_rect).get_area() > 0.35 * max(b_rect.get_area(), 1.0) for t_rect in table_rects):
+            continue
+        text = str(block[4]).strip()
+        if text:
+            items.append((float(block[1]), text))
+
+    # Format each table cleanly as pipe-delimited rows in vertical order.
+    for table in detected_tables:
+        try:
+            rows = table.extract()
+        except Exception:
+            continue
+        row_lines: list[str] = []
+        for row in rows or []:
+            cells = [re.sub(r"\s+", " ", str(c or "")).strip() for c in row]
+            if any(cells):
+                row_lines.append(" | ".join(cells))
+        if row_lines:
+            items.append((float(table.bbox[1]), "\n".join(row_lines)))
+
+    if not items:
+        return page.get_text("text")
+
+    items.sort(key=lambda pair: pair[0])
+    return "\n\n".join(text for _y, text in items)
+
+
+def _canonical_edge_line(line: str) -> str:
+    """Normalize only standalone page numbers so real body sentences aren't collapsed."""
+    stripped = re.sub(r"\s+", " ", line.strip())
+    if _STANDALONE_PAGE_NUM_RE.match(stripped):
+        return "__PAGE_NUM__"
+    return stripped.lower()
+
+
+def _strip_repeating_headers_footers(pages: list[str]) -> list[str]:
+    """Remove running header/footer lines repeated across >=60% of pages (4+ page PDFs).
+
+    Only inspects pages that contain at least 3 non-empty lines so short pages
+    (like 1-2 line cover sheets or sparse notes) never lose body content.
+    """
+    if len(pages) < 4:
+        return pages
+
+    top_counts: dict[str, int] = {}
+    bottom_counts: dict[str, int] = {}
+    split_pages: list[list[str]] = []
+
+    for page_text in pages:
+        lines = [ln for ln in page_text.split("\n")]
+        non_empty = [i for i, ln in enumerate(lines) if ln.strip()]
+        split_pages.append(lines)
+        if len(non_empty) < 3:
+            continue
+        top_key = _canonical_edge_line(lines[non_empty[0]])
+        if 3 <= len(top_key) <= 90:
+            top_counts[top_key] = top_counts.get(top_key, 0) + 1
+        bot_key = _canonical_edge_line(lines[non_empty[-1]])
+        if 3 <= len(bot_key) <= 90:
+            bottom_counts[bot_key] = bottom_counts.get(bot_key, 0) + 1
+
+    threshold = max(3, int(len(pages) * 0.6))
+    repeated_tops = {k for k, v in top_counts.items() if v >= threshold}
+    repeated_bots = {k for k, v in bottom_counts.items() if v >= threshold}
+    if not repeated_tops and not repeated_bots:
+        return pages
+
+    cleaned_pages: list[str] = []
+    for lines in split_pages:
+        non_empty = [i for i, ln in enumerate(lines) if ln.strip()]
+        if len(non_empty) >= 3:
+            first_idx = non_empty[0]
+            if _canonical_edge_line(lines[first_idx]) in repeated_tops:
+                lines[first_idx] = ""
+            last_idx = non_empty[-1]
+            if _canonical_edge_line(lines[last_idx]) in repeated_bots:
+                lines[last_idx] = ""
+        cleaned_pages.append("\n".join(lines).strip())
+    return cleaned_pages
+
+
+def _detect_heading_in_text(text: str) -> str | None:
+    """Detect a crisp section heading line inside a page/chunk (English or Amharic)."""
+    for raw_line in text.split("\n"):
+        line = raw_line.strip()
+        if _is_standalone_heading(line):
+            return line.rstrip(":").strip() if line.endswith(":") else line
+    return None
+
+
 def extract_and_chunk_pdf(
     file_bytes: bytes,
     chunk_size: int = CHUNK_SIZE,
     chunk_overlap: int = CHUNK_OVERLAP,
 ) -> tuple[int, list[dict[str, int | str]]]:
-    """Extract text page-by-page using PyMuPDF and return (page_count, chunks).
+    """Extract text and tables page-by-page using PyMuPDF and return (page_count, chunks).
 
-    Each chunk dict contains:
-      - page_number: 1-based PDF page number
-      - chunk_index: 0-based index within that page
-      - content: normalized chunk text
+    Also strips repeated running headers/footers on multi-page PDFs and prefixes
+    continuation chunks with their active section heading for better retrieval.
     """
     try:
         doc = fitz.open(stream=file_bytes, filetype="pdf")
@@ -339,17 +494,36 @@ def extract_and_chunk_pdf(
             raise InvalidPDFError("Encrypted or password-protected PDFs are not supported.")
 
         page_count = doc.page_count
-        chunks: list[dict[str, int | str]] = []
+        raw_pages: list[str] = []
+        for page in doc:
+            raw_pages.append(_extract_page_text_with_tables(page))
 
-        for page_number, page in enumerate(doc, start=1):
-            raw_text = page.get_text("text")
+        stripped_pages = _strip_repeating_headers_footers(raw_pages)
+        chunks: list[dict[str, int | str]] = []
+        active_heading: str | None = None
+
+        for page_number, raw_text in enumerate(stripped_pages, start=1):
             normalized = normalize_page_text(raw_text)
             if not normalized:
                 continue
 
-            for chunk_index, content in enumerate(
-                chunk_text(normalized, chunk_size=chunk_size, chunk_overlap=chunk_overlap)
-            ):
+            page_chunks = chunk_text(
+                normalized,
+                chunk_size=chunk_size,
+                chunk_overlap=chunk_overlap,
+            )
+            for chunk_index, content in enumerate(page_chunks):
+                heading_in_chunk = _detect_heading_in_text(content)
+                if (
+                    active_heading
+                    and not heading_in_chunk
+                    and active_heading.lower() not in content[:120].lower()
+                    and chunk_index > 0
+                ):
+                    content = f"[{active_heading}]\n{content}"
+                if heading_in_chunk:
+                    active_heading = heading_in_chunk
+
                 chunks.append(
                     {
                         "page_number": page_number,

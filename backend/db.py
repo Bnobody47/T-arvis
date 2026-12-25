@@ -338,6 +338,38 @@ def init_db() -> None:
                     ON chunk_embeddings_local (model_name);
                     """
                 )
+                # Persistent chat threads and messages (Batch 1 saved chats).
+                cur.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS conversations (
+                        id SERIAL PRIMARY KEY,
+                        title TEXT NOT NULL,
+                        document_id INTEGER NULL REFERENCES documents(id) ON DELETE SET NULL,
+                        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                    );
+                    """
+                )
+                cur.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS messages (
+                        id SERIAL PRIMARY KEY,
+                        conversation_id INTEGER NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+                        role TEXT NOT NULL CHECK (role IN ('user', 'assistant')),
+                        content TEXT NOT NULL,
+                        mode TEXT NULL,
+                        sources JSONB NULL,
+                        ai_error TEXT NULL,
+                        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                    );
+                    """
+                )
+                cur.execute(
+                    """
+                    CREATE INDEX IF NOT EXISTS idx_messages_conversation_id
+                    ON messages (conversation_id, id);
+                    """
+                )
             if config.is_vector_search_enabled():
                 init_ai_schema(conn)
 
@@ -347,6 +379,8 @@ def reset_database() -> None:
     with get_connection() as conn:
         with conn.transaction():
             with conn.cursor() as cur:
+                cur.execute("DROP TABLE IF EXISTS messages CASCADE;")
+                cur.execute("DROP TABLE IF EXISTS conversations CASCADE;")
                 cur.execute("DROP TABLE IF EXISTS chunk_embeddings_local CASCADE;")
                 cur.execute("DROP TABLE IF EXISTS chunk_embeddings CASCADE;")
                 cur.execute("DROP TABLE IF EXISTS chunks CASCADE;")
@@ -1146,8 +1180,14 @@ def fuse_hybrid_results(
         copy.setdefault("semantic_score", None)
         merged[cid] = copy
         has_kw.add(cid)
-        term_bonus = min(int(item.get("matched_terms") or 0), 5) * 0.0015
-        rrf_scores[cid] = rrf_scores.get(cid, 0.0) + (1.0 / (rrf_k + rank)) + term_bonus
+        hits = int(item.get("matched_terms") or 0)
+        # Prevent a single generic shared word (e.g. "days" / "ቀናት") from outranking
+        # a much stronger multilingual semantic match, while keeping it as a tiebreaker
+        # when semantic scores are close and keeping full weight for multi-term hits.
+        strong_kw = hits >= 2 or not semantic_results
+        kw_weight = 1.0 if strong_kw else 0.25
+        term_bonus = (min(hits, 5) * 0.0015) if strong_kw else 0.0
+        rrf_scores[cid] = rrf_scores.get(cid, 0.0) + (kw_weight / (rrf_k + rank)) + term_bonus
 
     for rank, item in enumerate(semantic_results, start=1):
         cid = int(item["chunk_id"])
@@ -1159,7 +1199,7 @@ def fuse_hybrid_results(
             copy = dict(item)
             copy.setdefault("matched_terms", 0)
             merged[cid] = copy
-        rrf_scores[cid] = rrf_scores.get(cid, 0.0) + (1.0 / (rrf_k + rank)) + (sem_score * 0.003)
+        rrf_scores[cid] = rrf_scores.get(cid, 0.0) + (1.0 / (rrf_k + rank)) + (sem_score * 0.06)
 
     ranked_ids = sorted(
         merged.keys(),
@@ -1223,3 +1263,151 @@ def fuse_hybrid_results(
                 results = filtered
 
     return results[:limit]
+
+
+# ---------------------------------------------------------------------------
+# Persistent chat conversations & messages
+# ---------------------------------------------------------------------------
+
+def create_conversation(
+    title: str = "New chat",
+    document_id: Optional[int] = None,
+) -> dict[str, Any]:
+    """Create a new chat conversation record."""
+    clean_title = (title or "New chat").strip()[:80] or "New chat"
+    with get_connection() as conn:
+        with conn.transaction():
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO conversations (title, document_id)
+                    VALUES (%(title)s, %(document_id)s)
+                    RETURNING id, title, document_id, created_at, updated_at;
+                    """,
+                    {"title": clean_title, "document_id": document_id},
+                )
+                row = dict(cur.fetchone())
+                row["message_count"] = 0
+                return row
+
+
+def list_conversations(limit: int = 50) -> list[dict[str, Any]]:
+    """List saved chat conversations ordered most recently updated first."""
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT
+                    c.id,
+                    c.title,
+                    c.document_id,
+                    c.created_at,
+                    c.updated_at,
+                    COUNT(m.id)::integer AS message_count
+                FROM conversations c
+                LEFT JOIN messages m ON m.conversation_id = c.id
+                GROUP BY c.id
+                ORDER BY c.updated_at DESC, c.id DESC
+                LIMIT %(limit)s::integer;
+                """,
+                {"limit": int(limit)},
+            )
+            return [dict(row) for row in cur.fetchall()]
+
+
+def get_conversation_with_messages(conversation_id: int) -> Optional[dict[str, Any]]:
+    """Fetch a single conversation and all of its ordered messages."""
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT id, title, document_id, created_at, updated_at
+                FROM conversations
+                WHERE id = %(conversation_id)s::integer;
+                """,
+                {"conversation_id": int(conversation_id)},
+            )
+            conv = cur.fetchone()
+            if conv is None:
+                return None
+
+            cur.execute(
+                """
+                SELECT id, conversation_id, role, content, mode, sources, ai_error, created_at
+                FROM messages
+                WHERE conversation_id = %(conversation_id)s::integer
+                ORDER BY id ASC;
+                """,
+                {"conversation_id": int(conversation_id)},
+            )
+            msgs = [dict(row) for row in cur.fetchall()]
+
+    result = dict(conv)
+    result["messages"] = msgs
+    return result
+
+
+def append_message(
+    conversation_id: int,
+    role: str,
+    content: str,
+    *,
+    mode: Optional[str] = None,
+    sources: Optional[list[dict[str, Any]]] = None,
+    ai_error: Optional[str] = None,
+) -> dict[str, Any]:
+    """Append a user or assistant message and bump the conversation's updated_at."""
+    from psycopg.types.json import Jsonb
+
+    with get_connection() as conn:
+        with conn.transaction():
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO messages (conversation_id, role, content, mode, sources, ai_error)
+                    VALUES (%(conversation_id)s, %(role)s, %(content)s, %(mode)s, %(sources)s, %(ai_error)s)
+                    RETURNING id, conversation_id, role, content, mode, sources, ai_error, created_at;
+                    """,
+                    {
+                        "conversation_id": int(conversation_id),
+                        "role": role,
+                        "content": content,
+                        "mode": mode,
+                        "sources": Jsonb(sources) if sources is not None else None,
+                        "ai_error": ai_error,
+                    },
+                )
+                msg = dict(cur.fetchone())
+                cur.execute(
+                    "UPDATE conversations SET updated_at = NOW() WHERE id = %(conversation_id)s::integer;",
+                    {"conversation_id": int(conversation_id)},
+                )
+                return msg
+
+
+def update_conversation_title(conversation_id: int, title: str) -> None:
+    """Update a conversation title cleanly."""
+    clean_title = (title or "New chat").strip()[:80] or "New chat"
+    with get_connection() as conn:
+        with conn.transaction():
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    UPDATE conversations
+                    SET title = %(title)s, updated_at = NOW()
+                    WHERE id = %(conversation_id)s::integer;
+                    """,
+                    {"title": clean_title, "conversation_id": int(conversation_id)},
+                )
+
+
+def delete_conversation(conversation_id: int) -> bool:
+    """Delete a conversation and cascade-delete all of its messages."""
+    with get_connection() as conn:
+        with conn.transaction():
+            with conn.cursor() as cur:
+                cur.execute(
+                    "DELETE FROM conversations WHERE id = %(conversation_id)s::integer RETURNING id;",
+                    {"conversation_id": int(conversation_id)},
+                )
+                return cur.fetchone() is not None

@@ -29,7 +29,13 @@ import config  # noqa: E402
 import db  # noqa: E402
 import fact_extractor  # noqa: E402
 from main import app  # noqa: E402
-from pdf_utils import EMPTY_PDF_MESSAGE, chunk_text, extract_best_snippet  # noqa: E402
+from pdf_utils import (  # noqa: E402
+    EMPTY_PDF_MESSAGE,
+    _strip_repeating_headers_footers,
+    chunk_text,
+    extract_and_chunk_pdf,
+    extract_best_snippet,
+)
 
 
 def _build_pdf_bytes(pages: list[str]) -> bytes:
@@ -1154,3 +1160,149 @@ def test_amharic_and_mixed_english_amharic_pipeline(
     )
     assert [m["role"] for m in body["messages"]] == ["system", "user", "assistant", "user"]
     assert "በአምላክ አዳነ" in body["messages"][2]["content"]
+
+
+def test_batch1_headers_headings_rewrite_rrf_and_conversations(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. Repeated header/footer stripping on 4+ page PDFs
+    raw_pages = [
+        f"ACME Engineering Manual - Confidential\nSection content for chapter {p} with unique details.\nPage {p} of 5"
+        for p in range(1, 6)
+    ]
+    cleaned = _strip_repeating_headers_footers(raw_pages)
+    assert all("ACME Engineering Manual" not in pg for pg in cleaned)
+    assert all("Page " not in pg for pg in cleaned)
+    assert "chapter 3" in cleaned[2]
+
+    # 2. Heading-aware continuation chunking
+    long_section = (
+        "CONCRETE CURING SPECIFICATION\n"
+        + " ".join(
+            [
+                f"Requirement {i} states slabs must stay moist during early structural strength gain."
+                for i in range(1, 28)
+            ]
+        )
+    )
+    pdf_bytes = _build_pdf_bytes([long_section])
+    _pc, pdf_chunks = extract_and_chunk_pdf(pdf_bytes, chunk_size=600, chunk_overlap=80)
+    assert len(pdf_chunks) >= 2
+    assert str(pdf_chunks[1]["content"]).startswith("[CONCRETE CURING SPECIFICATION]")
+
+    # 3. Follow-up query rewriting carries topic keywords cleanly at zero latency
+    rewritten = ai_service.rewrite_followup_query(
+        "and how about for walls?",
+        history=[
+            {"role": "user", "content": "What is the concrete curing time for slabs?"},
+            {"role": "assistant", "content": "Minimum 28 days."},
+        ],
+    )
+    assert "concrete" in rewritten.lower()
+    assert "curing" in rewritten.lower()
+    assert "walls" in rewritten.lower()
+
+    # Non-follow-up standalone question stays untouched
+    standalone = ai_service.rewrite_followup_query(
+        "Explain the complete employee annual leave approval workflow step by step",
+        history=[{"role": "user", "content": "What is concrete curing?"}],
+    )
+    assert "concrete" not in standalone.lower()
+
+    # 4. Cross-lingual RRF tuning: strong semantic hit beats weak 1-word generic FTS overlap
+    kw_hits = [
+        {
+            "chunk_id": 10,
+            "document_id": 2,
+            "filename": "HR_EN.docx",
+            "page_number": 1,
+            "chunk_index": 0,
+            "content": "16 days annual leave",
+            "matched_terms": 1,
+            "score": 0.1,
+        }
+    ]
+    sem_hits = [
+        {
+            "chunk_id": 20,
+            "document_id": 1,
+            "filename": "Construction_AM.docx",
+            "page_number": 1,
+            "chunk_index": 0,
+            "content": "የኮንክሪት መሰረት 28 ቀናት",
+            "semantic_score": 0.65,
+        },
+        {
+            "chunk_id": 10,
+            "document_id": 2,
+            "filename": "HR_EN.docx",
+            "page_number": 1,
+            "chunk_index": 0,
+            "content": "16 days annual leave",
+            "semantic_score": 0.36,
+        },
+    ]
+    fused = db.fuse_hybrid_results(kw_hits, sem_hits, limit=5)
+    assert fused[0]["filename"] == "Construction_AM.docx"
+
+    # 5. Persistent conversations CRUD + streaming persistence + skip_save_user regenerate
+    up = client.post(
+        "/upload",
+        files={"file": ("Policy.pdf", io.BytesIO(_build_pdf_bytes(["Annual leave is 16 days per year."])), "application/pdf")},
+    )
+    assert up.status_code == 201
+
+    conv_resp = client.post("/conversations", json={"title": "New chat"})
+    assert conv_resp.status_code == 201
+    conv_id = conv_resp.json()["conversation"]["id"]
+
+    class _FakeStreamCtx:
+        def __init__(self, *_a, **_kw):
+            self.status_code = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+        def iter_lines(self):
+            yield json.dumps({"message": {"content": "16 days [Policy.pdf, Page 1]."}, "done": False})
+            yield json.dumps({"done": True})
+
+    monkeypatch.setattr(httpx, "stream", _FakeStreamCtx)
+
+    s1 = client.post(
+        "/chat/stream",
+        json={"query": "how many days of annual leave?", "use_ai": True, "conversation_id": conv_id},
+    )
+    assert s1.status_code == 200
+
+    # Regenerate with skip_save_user=True does not duplicate user message
+    s2 = client.post(
+        "/chat/stream",
+        json={
+            "query": "how many days of annual leave?",
+            "use_ai": True,
+            "conversation_id": conv_id,
+            "skip_save_user": True,
+        },
+    )
+    assert s2.status_code == 200
+
+    loaded = client.get(f"/conversations/{conv_id}")
+    assert loaded.status_code == 200
+    loaded_data = loaded.json()
+    assert loaded_data["title"].startswith("how many days of annual leave")
+    roles = [m["role"] for m in loaded_data["messages"]]
+    assert roles == ["user", "assistant", "assistant"]
+    assert loaded_data["messages"][1]["content"] == "16 days [Policy.pdf, Page 1]."
+    assert len(loaded_data["messages"][1]["sources"]) == 1
+
+    listed = client.get("/conversations").json()["conversations"]
+    assert len(listed) == 1
+    assert listed[0]["id"] == conv_id
+    assert listed[0]["message_count"] == 3
+
+    assert client.delete(f"/conversations/{conv_id}").status_code == 200
+    assert client.get(f"/conversations/{conv_id}").status_code == 404

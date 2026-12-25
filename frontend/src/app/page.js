@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import MarkdownMessage from "../components/MarkdownMessage";
 
 const API_BASE_URL = (
   process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000"
@@ -18,61 +19,6 @@ const STARTER_PROMPTS = [
   "What is the name, email, or phone number?",
   "ስሙ እና ስልክ ቁጥሩ ምንድን ነው?",
 ];
-
-function CopyIcon() {
-  return (
-    <svg
-      width="13"
-      height="13"
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="2"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-    >
-      <rect x="9" y="9" width="13" height="13" rx="2" ry="2" />
-      <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
-    </svg>
-  );
-}
-
-function SparkIcon() {
-  return (
-    <svg
-      width="13"
-      height="13"
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="2"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-    >
-      <path d="M12 3l1.9 5.8a2 2 0 0 0 1.3 1.3L21 12l-5.8 1.9a2 2 0 0 0-1.3 1.3L12 21l-1.9-5.8a2 2 0 0 0-1.3-1.3L3 12l5.8-1.9a2 2 0 0 0 1.3-1.3L12 3z" />
-    </svg>
-  );
-}
-
-function CheckIcon() {
-  return (
-    <svg
-      width="13"
-      height="13"
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="2.4"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-    >
-      <polyline points="20 6 9 17 4 12" />
-    </svg>
-  );
-}
 
 function getFileType(docOrFilename) {
   if (typeof docOrFilename === "object" && docOrFilename?.file_type) {
@@ -95,10 +41,6 @@ function formatFileSize(bytes) {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
-/**
- * Safely parse PostgreSQL ts_headline output using [[HL]] / [[/HL]] markers
- * into React elements without using dangerouslySetInnerHTML.
- */
 function renderHighlightedText(highlightedText, fallbackText) {
   const source =
     typeof highlightedText === "string" && highlightedText.length > 0
@@ -119,22 +61,18 @@ function renderHighlightedText(highlightedText, fallbackText) {
       nodes.push(source.slice(cursor));
       break;
     }
-
     if (startIdx > cursor) {
       nodes.push(source.slice(cursor, startIdx));
     }
-
     const contentStart = startIdx + HL_START.length;
     const endIdx = source.indexOf(HL_END, contentStart);
     if (endIdx === -1) {
       nodes.push(source.slice(startIdx));
       break;
     }
-
-    const matchedWord = source.slice(contentStart, endIdx);
     nodes.push(
       <mark key={`hl-${keyIndex++}`} className="hl">
-        {matchedWord}
+        {source.slice(contentStart, endIdx)}
       </mark>
     );
     cursor = endIdx + HL_END.length;
@@ -153,24 +91,14 @@ async function extractErrorMessage(response, fallback) {
       return data.detail.map((item) => item.msg || String(item)).join(" ");
     }
   } catch {
-    // Ignore non-JSON error responses and fall back to status text.
+    // Ignore non-JSON error bodies.
   }
   return fallback || `Request failed (${response.status}).`;
 }
 
 function UploadIcon() {
   return (
-    <svg
-      width="20"
-      height="20"
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="2"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-    >
+    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
       <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
       <polyline points="17 8 12 3 7 8" />
       <line x1="12" y1="3" x2="12" y2="15" />
@@ -180,17 +108,7 @@ function UploadIcon() {
 
 function FileIcon() {
   return (
-    <svg
-      width="16"
-      height="16"
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="2"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-    >
+    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
       <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
       <polyline points="14 2 14 8 20 8" />
       <line x1="16" y1="13" x2="8" y2="13" />
@@ -199,37 +117,25 @@ function FileIcon() {
   );
 }
 
-function ChatIcon({ size = 20 }) {
+function ChatIcon({ size = 18 }) {
   return (
-    <svg
-      width={size}
-      height={size}
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="2"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-    >
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
       <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
+    </svg>
+  );
+}
+
+function SparkIcon() {
+  return (
+    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M12 3l1.9 5.8a2 2 0 0 0 1.3 1.3L21 12l-5.8 1.9a2 2 0 0 0-1.3 1.3L12 21l-1.9-5.8a2 2 0 0 0-1.3-1.3L3 12l5.8-1.9a2 2 0 0 0 1.3-1.3L12 3z" />
     </svg>
   );
 }
 
 function SendIcon() {
   return (
-    <svg
-      width="17"
-      height="17"
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="2"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-    >
+    <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
       <line x1="22" y1="2" x2="11" y2="13" />
       <polygon points="22 2 15 22 11 13 2 9 22 2" />
     </svg>
@@ -238,31 +144,59 @@ function SendIcon() {
 
 function StopIcon() {
   return (
-    <svg
-      width="14"
-      height="14"
-      viewBox="0 0 24 24"
-      fill="currentColor"
-      aria-hidden="true"
-    >
+    <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
       <rect x="5" y="5" width="14" height="14" rx="2.5" />
+    </svg>
+  );
+}
+
+function CopyIcon() {
+  return (
+    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <rect x="9" y="9" width="13" height="13" rx="2" ry="2" />
+      <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+    </svg>
+  );
+}
+
+function CheckIcon() {
+  return (
+    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <polyline points="20 6 9 17 4 12" />
+    </svg>
+  );
+}
+
+function RefreshIcon() {
+  return (
+    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <polyline points="23 4 23 10 17 10" />
+      <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10" />
+    </svg>
+  );
+}
+
+function PlusIcon() {
+  return (
+    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <line x1="12" y1="5" x2="12" y2="19" />
+      <line x1="5" y1="12" x2="19" y2="12" />
+    </svg>
+  );
+}
+
+function SidebarIcon() {
+  return (
+    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <rect x="3" y="3" width="18" height="18" rx="2" />
+      <line x1="9" y1="3" x2="9" y2="21" />
     </svg>
   );
 }
 
 function TrashIcon() {
   return (
-    <svg
-      width="15"
-      height="15"
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="2"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-    >
+    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
       <polyline points="3 6 5 6 21 6" />
       <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6" />
       <path d="M10 11v6" />
@@ -274,11 +208,15 @@ function TrashIcon() {
 
 export default function HomePage() {
   const fileInputRef = useRef(null);
+  const composerRef = useRef(null);
   const messagesEndRef = useRef(null);
   const nextMessageIdRef = useRef(1);
   const abortControllerRef = useRef(null);
 
-  const [backendStatus, setBackendStatus] = useState("checking"); // checking | online | offline
+  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [sidebarTab, setSidebarTab] = useState("docs"); // docs | chats
+
+  const [backendStatus, setBackendStatus] = useState("checking");
   const [searchMode, setSearchMode] = useState("keyword");
   const [aiStatus, setAiStatus] = useState(null);
   const [hybridEnabled, setHybridEnabled] = useState(false);
@@ -293,9 +231,12 @@ export default function HomePage() {
   const [loadingDocs, setLoadingDocs] = useState(true);
   const [docsError, setDocsError] = useState("");
 
+  const [conversations, setConversations] = useState([]);
+  const [activeConvId, setActiveConvId] = useState(null);
+
   const [isDragActive, setIsDragActive] = useState(false);
   const [uploading, setUploading] = useState(false);
-  const [uploadingName, setUploadingName] = useState("");
+  const [uploadProgressLabel, setUploadProgressLabel] = useState("");
   const [uploadError, setUploadError] = useState("");
   const [uploadSuccess, setUploadSuccess] = useState("");
 
@@ -307,6 +248,7 @@ export default function HomePage() {
   const [sending, setSending] = useState(false);
   const [openSourcesByMsg, setOpenSourcesByMsg] = useState(() => new Set());
   const [expandedChunks, setExpandedChunks] = useState(() => new Set());
+  const [highlightedSourceKey, setHighlightedSourceKey] = useState(null);
 
   const fetchEmbedStats = useCallback(async () => {
     try {
@@ -319,7 +261,7 @@ export default function HomePage() {
         setHybridEnabled(Boolean(data?.enabled));
       }
     } catch {
-      // Non-blocking status check
+      // Non-blocking
     }
   }, []);
 
@@ -368,11 +310,9 @@ export default function HomePage() {
         cache: "no-store",
       });
       if (!response.ok) {
-        const message = await extractErrorMessage(
-          response,
-          "Could not load uploaded PDFs."
+        setDocsError(
+          await extractErrorMessage(response, "Could not load documents.")
         );
-        setDocsError(message);
         setBackendStatus("offline");
         return;
       }
@@ -380,106 +320,144 @@ export default function HomePage() {
       setDocuments(Array.isArray(data?.documents) ? data.documents : []);
       setBackendStatus("online");
     } catch {
-      setDocsError(
-        `Unable to reach the backend at ${API_BASE_URL}. Make sure FastAPI is running.`
-      );
+      setDocsError(`Unable to reach ${API_BASE_URL}. Make sure the server is running.`);
       setBackendStatus("offline");
     } finally {
       setLoadingDocs(false);
     }
   }, []);
 
+  const fetchConversations = useCallback(async () => {
+    try {
+      const resp = await fetch(`${API_BASE_URL}/conversations`, {
+        cache: "no-store",
+      });
+      if (resp.ok) {
+        const data = await resp.json();
+        setConversations(Array.isArray(data?.conversations) ? data.conversations : []);
+      }
+    } catch {
+      // Non-blocking
+    }
+  }, []);
+
   useEffect(() => {
     fetchHealth();
     fetchDocuments();
-  }, [fetchHealth, fetchDocuments]);
+    fetchConversations();
+  }, [fetchHealth, fetchDocuments, fetchConversations]);
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
   }, [messages, sending]);
 
-  const handleUploadFile = useCallback(
-    async (file) => {
-      if (!file || uploading) return;
+  // Auto-grow composer textarea
+  useEffect(() => {
+    const el = composerRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${Math.min(el.scrollHeight, 160)}px`;
+  }, [draft]);
+
+  // Ctrl+K / Cmd+K focuses the chat input
+  useEffect(() => {
+    const onKeyDown = (event) => {
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") {
+        event.preventDefault();
+        composerRef.current?.focus();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+
+  const handleUploadFiles = useCallback(
+    async (fileList) => {
+      const files = Array.from(fileList || []);
+      if (files.length === 0 || uploading) return;
 
       setUploadError("");
       setUploadSuccess("");
-
-      const lowerName = file.name.toLowerCase();
-      if (!SUPPORTED_EXTS.some((ext) => lowerName.endsWith(ext))) {
-        setUploadError(
-          "Unsupported file type. Please upload a PDF (.pdf) or Word document (.docx, .doc)."
-        );
-        return;
-      }
-      if (file.size === 0) {
-        setUploadError("The selected file is empty.");
-        return;
-      }
-      if (file.size > MAX_FILE_SIZE_BYTES) {
-        setUploadError(
-          `File exceeds the maximum allowed size of ${MAX_FILE_SIZE_MB} MB.`
-        );
-        return;
-      }
-
       setUploading(true);
-      setUploadingName(file.name);
+
+      const added = [];
+      const errors = [];
+      let lastWarning = "";
 
       try {
-        const formData = new FormData();
-        formData.append("file", file);
+        for (let idx = 0; idx < files.length; idx++) {
+          const file = files[idx];
+          const label =
+            files.length > 1
+              ? `Adding ${idx + 1} of ${files.length}: ${file.name}`
+              : `Adding ${file.name}…`;
+          setUploadProgressLabel(label);
 
-        const response = await fetch(`${API_BASE_URL}/upload`, {
-          method: "POST",
-          body: formData,
-        });
+          const lowerName = file.name.toLowerCase();
+          if (!SUPPORTED_EXTS.some((ext) => lowerName.endsWith(ext))) {
+            errors.push(`${file.name}: unsupported type (use PDF or Word).`);
+            continue;
+          }
+          if (file.size === 0) {
+            errors.push(`${file.name}: file is empty.`);
+            continue;
+          }
+          if (file.size > MAX_FILE_SIZE_BYTES) {
+            errors.push(`${file.name}: exceeds ${MAX_FILE_SIZE_MB} MB.`);
+            continue;
+          }
 
-        if (!response.ok) {
-          const message = await extractErrorMessage(
-            response,
-            "Upload failed. Please try again."
-          );
-          setUploadError(message);
-          return;
+          try {
+            const formData = new FormData();
+            formData.append("file", file);
+            const response = await fetch(`${API_BASE_URL}/upload`, {
+              method: "POST",
+              body: formData,
+            });
+            if (!response.ok) {
+              const msg = await extractErrorMessage(response, "Upload failed.");
+              errors.push(`${file.name}: ${msg}`);
+              continue;
+            }
+            const data = await response.json();
+            const docName = data?.document?.filename || file.name;
+            added.push(docName);
+            if (data?.embedding_warning) {
+              lastWarning = data.embedding_warning;
+            }
+          } catch {
+            errors.push(`${file.name}: could not reach server.`);
+            setBackendStatus("offline");
+          }
         }
 
-        const data = await response.json();
-        const docName = data?.document?.filename || file.name;
-        const pageCount = data?.document?.page_count;
-
-        setUploadSuccess(
-          `Added “${docName}”${
-            pageCount ? ` (${pageCount} ${pageCount === 1 ? "page" : "pages"})` : ""
-          }.`
-        );
-        if (data?.embedding_warning) {
-          setIndexMessage(data.embedding_warning);
-        } else {
-          setIndexMessage("");
+        if (added.length === 1) {
+          setUploadSuccess(`Added “${added[0]}”.`);
+        } else if (added.length > 1) {
+          setUploadSuccess(`Added ${added.length} documents.`);
+        }
+        if (errors.length > 0) {
+          setUploadError(errors.join(" "));
+        }
+        if (lastWarning) {
+          setIndexMessage(lastWarning);
         }
         setBackendStatus("online");
         await Promise.all([fetchDocuments(), fetchEmbedStats()]);
-      } catch {
-        setUploadError(
-          `Unable to reach the backend at ${API_BASE_URL}. Make sure FastAPI is running.`
-        );
-        setBackendStatus("offline");
       } finally {
         setUploading(false);
-        setUploadingName("");
+        setUploadProgressLabel("");
         if (fileInputRef.current) {
           fileInputRef.current.value = "";
         }
       }
     },
-    [fetchDocuments, uploading]
+    [fetchDocuments, fetchEmbedStats, uploading]
   );
 
   const handleFileInputChange = (event) => {
-    const file = event.target.files?.[0];
-    if (file) {
-      handleUploadFile(file);
+    if (event.target.files?.length) {
+      handleUploadFiles(event.target.files);
     }
   };
 
@@ -487,9 +465,8 @@ export default function HomePage() {
     event.preventDefault();
     event.stopPropagation();
     setIsDragActive(false);
-    const file = event.dataTransfer?.files?.[0];
-    if (file) {
-      handleUploadFile(file);
+    if (event.dataTransfer?.files?.length) {
+      handleUploadFiles(event.dataTransfer.files);
     }
   };
 
@@ -514,14 +491,11 @@ export default function HomePage() {
         method: "DELETE",
       });
       if (!response.ok) {
-        const message = await extractErrorMessage(
-          response,
-          "Could not delete document."
+        setDocsError(
+          await extractErrorMessage(response, "Could not delete document.")
         );
-        setDocsError(message);
         return;
       }
-
       setDocuments((prev) => prev.filter((doc) => doc.id !== documentId));
       setSelectedDocId((prev) => (prev === documentId ? null : prev));
       setMessages((prev) =>
@@ -539,9 +513,7 @@ export default function HomePage() {
       setConfirmDeleteId(null);
       await fetchEmbedStats();
     } catch {
-      setDocsError(
-        `Unable to reach the backend at ${API_BASE_URL}. Make sure FastAPI is running.`
-      );
+      setDocsError(`Unable to reach ${API_BASE_URL}.`);
       setBackendStatus("offline");
     } finally {
       setDeletingId(null);
@@ -558,24 +530,101 @@ export default function HomePage() {
         method: "POST",
       });
       if (!resp.ok) {
-        const msg = await extractErrorMessage(
-          resp,
-          "Could not generate embeddings."
+        setUploadError(
+          await extractErrorMessage(resp, "Could not finish indexing.")
         );
-        setUploadError(msg);
         return;
       }
       const data = await resp.json();
       setEmbedStats({ enabled: true, ...data });
-      setIndexMessage("Documents updated for smart search.");
+      setIndexMessage("Documents are up to date.");
     } catch {
-      setUploadError(
-        `Unable to reach the backend at ${API_BASE_URL}. Make sure FastAPI is running.`
-      );
+      setUploadError(`Unable to reach ${API_BASE_URL}.`);
     } finally {
       setIndexingVectors(false);
     }
   };
+
+  const handleOpenConversation = async (convId) => {
+    if (sending) return;
+    try {
+      const resp = await fetch(`${API_BASE_URL}/conversations/${convId}`, {
+        cache: "no-store",
+      });
+      if (!resp.ok) return;
+      const data = await resp.json();
+      setActiveConvId(convId);
+      setSelectedDocId(data.document_id ?? null);
+      const loaded = (data.messages || []).map((m) => ({
+        id: `db-${m.id}`,
+        role: m.role,
+        mode: m.mode || "ai",
+        content: m.content,
+        hasAiAnswer: m.role === "assistant" && m.mode === "ai" && !m.ai_error,
+        aiError: m.ai_error || "",
+        sources: Array.isArray(m.sources) ? m.sources : [],
+        isStreaming: false,
+      }));
+      setMessages(loaded);
+      setOpenSourcesByMsg(new Set());
+      setExpandedChunks(new Set());
+    } catch {
+      // Ignore transient load error
+    }
+  };
+
+  const handleDeleteConversation = async (convId) => {
+    try {
+      const resp = await fetch(`${API_BASE_URL}/conversations/${convId}`, {
+        method: "DELETE",
+      });
+      if (!resp.ok) return;
+      setConversations((prev) => prev.filter((c) => c.id !== convId));
+      if (activeConvId === convId) {
+        setActiveConvId(null);
+        setMessages([]);
+        setOpenSourcesByMsg(new Set());
+        setExpandedChunks(new Set());
+      }
+    } catch {
+      // Ignore
+    }
+  };
+
+  const handleNewChat = () => {
+    if (sending) return;
+    setActiveConvId(null);
+    setMessages([]);
+    setOpenSourcesByMsg(new Set());
+    setExpandedChunks(new Set());
+    setDraft("");
+    composerRef.current?.focus();
+  };
+
+  const ensureConversation = useCallback(async () => {
+    if (activeConvId !== null) return activeConvId;
+    try {
+      const resp = await fetch(`${API_BASE_URL}/conversations`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          title: "New chat",
+          document_id: selectedDocId,
+        }),
+      });
+      if (resp.ok) {
+        const data = await resp.json();
+        const convId = data?.conversation?.id ?? null;
+        if (convId !== null) {
+          setActiveConvId(convId);
+          return convId;
+        }
+      }
+    } catch {
+      // Continue chat without persistence if unavailable
+    }
+    return null;
+  }, [activeConvId, selectedDocId]);
 
   const handleCopyAnswer = async (msgId, text) => {
     try {
@@ -585,8 +634,25 @@ export default function HomePage() {
         setCopiedMsgId((prev) => (prev === msgId ? null : prev));
       }, 1600);
     } catch {
-      // Clipboard unavailable in insecure context
+      // Clipboard unavailable
     }
+  };
+
+  const handleCitationClick = (msgId, src) => {
+    const key = `${msgId}-${src.chunk_id}`;
+    setOpenSourcesByMsg((prev) => {
+      const next = new Set(prev);
+      next.add(msgId);
+      return next;
+    });
+    setHighlightedSourceKey(key);
+    setTimeout(() => {
+      const el = document.getElementById(`src-${key}`);
+      el?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    }, 60);
+    setTimeout(() => {
+      setHighlightedSourceKey((prev) => (prev === key ? null : prev));
+    }, 2000);
   };
 
   const stopStreaming = useCallback(() => {
@@ -594,17 +660,16 @@ export default function HomePage() {
   }, []);
 
   const sendMessage = useCallback(
-    async (rawQuestion) => {
+    async (rawQuestion, options = {}) => {
+      const { skipUserBubble = false, baseMessages = null } = options;
       const question = (rawQuestion ?? draft).trim();
       if (!question || sending) return;
 
+      const workingMessages = baseMessages ?? messages;
       const userMsgId = nextMessageIdRef.current++;
       const assistantMsgId = nextMessageIdRef.current++;
-      const startedAt = performance.now();
-      let firstTokenMs = null;
 
-      // Build compact prior history for multi-turn follow-ups in AI mode
-      const historyPayload = messages
+      const historyPayload = workingMessages
         .filter(
           (msg) =>
             (msg.role === "user" || msg.role === "assistant") &&
@@ -619,24 +684,26 @@ export default function HomePage() {
       const controller = new AbortController();
       abortControllerRef.current = controller;
 
-      setMessages((prev) => [
-        ...prev,
-        { id: userMsgId, role: "user", content: question },
-        {
+      setMessages((prev) => {
+        const base = baseMessages ?? prev;
+        const next = skipUserBubble
+          ? [...base]
+          : [...base, { id: userMsgId, role: "user", content: question }];
+        next.push({
           id: assistantMsgId,
           role: "assistant",
           mode: searchMode === "ai" && useAi ? "ai" : "keyword",
           content: "",
           hasAiAnswer: false,
           aiError: "",
-          usedFallbackContext: false,
           sources: [],
           isStreaming: true,
-          firstTokenSec: null,
-          totalSec: null,
-        },
-      ]);
-      setDraft("");
+        });
+        return next;
+      });
+      if (!skipUserBubble) {
+        setDraft("");
+      }
       setSending(true);
 
       const updateAssistant = (updater) => {
@@ -645,8 +712,16 @@ export default function HomePage() {
         );
       };
 
+      const convId = await ensureConversation();
+
       try {
-        const payload = { query: question };
+        const payload = {
+          query: question,
+          skip_save_user: Boolean(skipUserBubble),
+        };
+        if (convId !== null) {
+          payload.conversation_id = convId;
+        }
         if (selectedDocId !== null) {
           payload.document_id = selectedDocId;
         }
@@ -684,7 +759,6 @@ export default function HomePage() {
         let metaMode = searchMode === "ai" && useAi ? "ai" : "keyword";
         let metaSourcesCount = 0;
         let streamedText = "";
-        let streamError = "";
 
         const handleLine = (rawLine) => {
           const line = rawLine.trim();
@@ -704,9 +778,6 @@ export default function HomePage() {
             updateAssistant((msg) => ({
               ...msg,
               mode: metaMode,
-              retrievalMode: event.retrieval_mode || metaMode,
-              answerSource: event.answer_source || (metaMode === "ai" ? "ollama" : "keyword"),
-              usedFallbackContext: Boolean(event.used_fallback_context),
               sources,
               content:
                 metaMode === "keyword"
@@ -718,7 +789,6 @@ export default function HomePage() {
                   : msg.content,
             }));
 
-            // Auto-open sources immediately in keyword mode.
             if (sources.length > 0 && metaMode !== "ai") {
               setOpenSourcesByMsg((prev) => {
                 const next = new Set(prev);
@@ -727,26 +797,21 @@ export default function HomePage() {
               });
             }
           } else if (event.type === "token" && typeof event.text === "string") {
-            if (firstTokenMs === null) {
-              firstTokenMs = performance.now() - startedAt;
-            }
             streamedText += event.text;
             updateAssistant((msg) => ({
               ...msg,
               hasAiAnswer: true,
               content: streamedText,
-              firstTokenSec: Number((firstTokenMs / 1000).toFixed(2)),
             }));
           } else if (event.type === "error" && typeof event.error === "string") {
-            streamError = event.error;
             updateAssistant((msg) => ({
               ...msg,
-              aiError: streamError,
+              aiError: event.error,
               content:
                 streamedText ||
                 (metaSourcesCount > 0
                   ? "Could not generate an answer right now — here are the matching passages."
-                  : streamError),
+                  : event.error),
             }));
             if (metaSourcesCount > 0) {
               setOpenSourcesByMsg((prev) => {
@@ -772,31 +837,24 @@ export default function HomePage() {
           handleLine(buffer);
         }
 
-        const totalSec = Number(
-          ((performance.now() - startedAt) / 1000).toFixed(2)
-        );
         updateAssistant((msg) => ({
           ...msg,
           isStreaming: false,
-          totalSec,
         }));
         setBackendStatus("online");
+        fetchConversations();
       } catch (err) {
         if (err?.name === "AbortError") {
-          const totalSec = Number(
-            ((performance.now() - startedAt) / 1000).toFixed(2)
-          );
           updateAssistant((msg) => ({
             ...msg,
             isStreaming: false,
-            content: msg.content || "Generation stopped.",
-            totalSec,
+            content: msg.content || "Stopped.",
           }));
           return;
         }
         updateAssistant((msg) => ({
           ...msg,
-          content: `Unable to reach the backend at ${API_BASE_URL}. Make sure FastAPI is running.`,
+          content: `Unable to reach ${API_BASE_URL}. Make sure the server is running.`,
           isError: true,
           isStreaming: false,
         }));
@@ -806,8 +864,32 @@ export default function HomePage() {
         setSending(false);
       }
     },
-    [draft, messages, searchMode, selectedDocId, sending, useAi]
+    [
+      draft,
+      ensureConversation,
+      fetchConversations,
+      messages,
+      searchMode,
+      selectedDocId,
+      sending,
+      useAi,
+    ]
   );
+
+  const handleRegenerate = () => {
+    if (sending || messages.length < 2) return;
+    const lastIdx = messages.length - 1;
+    if (messages[lastIdx]?.role !== "assistant") return;
+    const prevUserMsg = [...messages.slice(0, lastIdx)]
+      .reverse()
+      .find((m) => m.role === "user");
+    if (!prevUserMsg) return;
+    const trimmed = messages.slice(0, lastIdx);
+    sendMessage(prevUserMsg.content, {
+      skipUserBubble: true,
+      baseMessages: trimmed,
+    });
+  };
 
   const handleSubmit = (event) => {
     event.preventDefault();
@@ -819,12 +901,6 @@ export default function HomePage() {
       event.preventDefault();
       sendMessage();
     }
-  };
-
-  const clearChat = () => {
-    setMessages([]);
-    setOpenSourcesByMsg(new Set());
-    setExpandedChunks(new Set());
   };
 
   const toggleSourcesDrawer = (msgId) => {
@@ -846,11 +922,25 @@ export default function HomePage() {
     });
   };
 
+  const selectedDocObj =
+    selectedDocId !== null
+      ? documents.find((d) => d.id === selectedDocId) || null
+      : null;
+
   return (
     <div className="app-shell">
       <header className="topbar">
         <div className="topbar-inner">
           <div className="brand">
+            <button
+              type="button"
+              className="icon-btn sidebar-toggle-btn"
+              title={sidebarOpen ? "Hide sidebar" : "Show sidebar"}
+              aria-label={sidebarOpen ? "Hide sidebar" : "Show sidebar"}
+              onClick={() => setSidebarOpen((prev) => !prev)}
+            >
+              <SidebarIcon />
+            </button>
             <div className="brand-mark" aria-hidden="true">
               T
             </div>
@@ -881,241 +971,334 @@ export default function HomePage() {
         </div>
       </header>
 
-      <main className="workspace workspace-chat">
-        {/* Left Panel: PDF Management */}
-        <aside className="panel sidebar-panel" aria-label="PDF management">
-          <div className="panel-header">
-            <h2 className="panel-title">Documents</h2>
-            <span className="count-badge">{documents.length}</span>
-          </div>
-
-          {hybridEnabled && embedStats && embedStats.missing_chunks > 0 && (
-            <div className="vector-status-card">
-              <div className="vector-status-info">
-                <span className="vector-dot pending" />
-                <span className="vector-status-text">Finish indexing files</span>
-              </div>
+      <main className={`workspace${sidebarOpen ? "" : " sidebar-collapsed"}`}>
+        {sidebarOpen && (
+          <aside className="panel sidebar-panel" aria-label="Documents and chats">
+            <div className="sidebar-tabs" role="tablist">
               <button
                 type="button"
-                className="btn-index"
-                onClick={handleBackfillVectors}
-                disabled={indexingVectors}
+                role="tab"
+                aria-selected={sidebarTab === "docs"}
+                className={`sidebar-tab${sidebarTab === "docs" ? " is-active" : ""}`}
+                onClick={() => setSidebarTab("docs")}
               >
-                {indexingVectors ? (
-                  <>
-                    <span className="spinner spinner-sm" />
-                    Updating
-                  </>
-                ) : (
-                  "Update"
-                )}
+                Documents
+                <span className="tab-count">{documents.length}</span>
               </button>
-            </div>
-          )}
-
-          {indexMessage && (
-            <div className="banner banner-success" role="status">
-              <span>{indexMessage}</span>
               <button
                 type="button"
-                className="banner-dismiss"
-                aria-label="Dismiss message"
-                onClick={() => setIndexMessage("")}
+                role="tab"
+                aria-selected={sidebarTab === "chats"}
+                className={`sidebar-tab${sidebarTab === "chats" ? " is-active" : ""}`}
+                onClick={() => setSidebarTab("chats")}
               >
-                ×
+                Chats
+                <span className="tab-count">{conversations.length}</span>
               </button>
             </div>
-          )}
 
-          <div
-            role="button"
-            tabIndex={uploading ? -1 : 0}
-            aria-label="Upload a PDF file"
-            className={`dropzone${isDragActive ? " drag-active" : ""}${
-              uploading ? " disabled" : ""
-            }`}
-            onClick={() => {
-              if (!uploading) fileInputRef.current?.click();
-            }}
-            onKeyDown={(event) => {
-              if (!uploading && (event.key === "Enter" || event.key === " ")) {
-                event.preventDefault();
-                fileInputRef.current?.click();
-              }
-            }}
-            onDragOver={handleDragOver}
-            onDragLeave={handleDragLeave}
-            onDrop={handleDrop}
-          >
-            <input
-              ref={fileInputRef}
-              type="file"
-              accept=".pdf,.docx,.doc,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/msword"
-              className="dropzone-input"
-              onChange={handleFileInputChange}
-              disabled={uploading}
-            />
-            <div className="dropzone-icon">
-              {uploading ? <span className="spinner" /> : <UploadIcon />}
-            </div>
-            {uploading ? (
+            {sidebarTab === "docs" ? (
               <>
-                <p className="dropzone-primary">Adding file…</p>
-                <p className="dropzone-hint">{uploadingName}</p>
-              </>
-            ) : (
-              <>
-                <p className="dropzone-primary">
-                  Drop a file or <span>browse</span>
-                </p>
-                <p className="dropzone-hint">
-                  PDF or Word · up to {MAX_FILE_SIZE_MB} MB
-                </p>
-              </>
-            )}
-          </div>
-
-          {uploadError && (
-            <div className="banner banner-error" role="alert">
-              <span>{uploadError}</span>
-              <button
-                type="button"
-                className="banner-dismiss"
-                aria-label="Dismiss error"
-                onClick={() => setUploadError("")}
-              >
-                ×
-              </button>
-            </div>
-          )}
-
-          {uploadSuccess && (
-            <div className="banner banner-success" role="status">
-              <span>{uploadSuccess}</span>
-              <button
-                type="button"
-                className="banner-dismiss"
-                aria-label="Dismiss message"
-                onClick={() => setUploadSuccess("")}
-              >
-                ×
-              </button>
-            </div>
-          )}
-
-          {docsError && (
-            <div className="banner banner-error" role="alert">
-              <span>{docsError}</span>
-              <button
-                type="button"
-                className="banner-dismiss"
-                aria-label="Dismiss error"
-                onClick={() => setDocsError("")}
-              >
-                ×
-              </button>
-            </div>
-          )}
-
-          <div className="doc-section">
-            {loadingDocs ? (
-              <div className="empty-sidebar">Loading documents…</div>
-            ) : documents.length === 0 ? (
-              <div className="empty-sidebar">
-                <strong>No documents yet</strong>
-                Upload a PDF or Word file to get started.
-              </div>
-            ) : (
-              <ul className="doc-list">
-                {documents.map((doc) => {
-                  const isConfirming = confirmDeleteId === doc.id;
-                  const isDeleting = deletingId === doc.id;
-                  const isSelected = selectedDocId === doc.id;
-                  const ftype = getFileType(doc);
-                  const isWord = ftype === "docx" || ftype === "doc";
-                  return (
-                    <li
-                      key={doc.id}
-                      className={`doc-item${isSelected ? " is-selected" : ""}`}
+                {hybridEnabled && embedStats && embedStats.missing_chunks > 0 && (
+                  <div className="vector-status-card">
+                    <div className="vector-status-info">
+                      <span className="vector-dot pending" />
+                      <span className="vector-status-text">
+                        Finish indexing files
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      className="btn-index"
+                      onClick={handleBackfillVectors}
+                      disabled={indexingVectors}
                     >
-                      <div className="doc-item-row">
-                        <div className={`doc-icon${isWord ? " is-word" : ""}`}>
-                          <FileIcon />
-                        </div>
-                        <button
-                          type="button"
-                          className="doc-meta-btn"
-                          title={
-                            isSelected
-                              ? "Click to search all documents"
-                              : `Click to focus chat on ${doc.filename}`
-                          }
-                          onClick={() =>
-                            setSelectedDocId((prev) =>
-                              prev === doc.id ? null : doc.id
-                            )
-                          }
-                        >
-                          <p className="doc-name" title={doc.filename}>
-                            {doc.filename}
-                          </p>
-                          <p className="doc-details">
-                            <span
-                              className={`type-chip${isWord ? " is-word" : ""}`}
-                            >
-                              {ftype.toUpperCase()}
-                            </span>{" "}
-                            {doc.page_count}{" "}
-                            {doc.page_count === 1 ? "page" : "pages"} ·{" "}
-                            {formatFileSize(doc.file_size)}
-                          </p>
-                        </button>
-                        {!isConfirming && (
-                          <button
-                            type="button"
-                            className="icon-btn"
-                            title="Delete document"
-                            aria-label={`Delete ${doc.filename}`}
-                            onClick={() => setConfirmDeleteId(doc.id)}
-                          >
-                            <TrashIcon />
-                          </button>
-                        )}
-                      </div>
+                      {indexingVectors ? (
+                        <>
+                          <span className="spinner spinner-sm" />
+                          Updating
+                        </>
+                      ) : (
+                        "Update"
+                      )}
+                    </button>
+                  </div>
+                )}
 
-                      {isConfirming && (
-                        <div className="confirm-bar">
-                          <span>Remove this document?</span>
-                          <div className="confirm-actions">
+                {indexMessage && (
+                  <div className="banner banner-success" role="status">
+                    <span>{indexMessage}</span>
+                    <button
+                      type="button"
+                      className="banner-dismiss"
+                      aria-label="Dismiss message"
+                      onClick={() => setIndexMessage("")}
+                    >
+                      ×
+                    </button>
+                  </div>
+                )}
+
+                <div
+                  role="button"
+                  tabIndex={uploading ? -1 : 0}
+                  aria-label="Upload PDF or Word files"
+                  className={`dropzone${isDragActive ? " drag-active" : ""}${
+                    uploading ? " disabled" : ""
+                  }`}
+                  onClick={() => {
+                    if (!uploading) fileInputRef.current?.click();
+                  }}
+                  onKeyDown={(event) => {
+                    if (
+                      !uploading &&
+                      (event.key === "Enter" || event.key === " ")
+                    ) {
+                      event.preventDefault();
+                      fileInputRef.current?.click();
+                    }
+                  }}
+                  onDragOver={handleDragOver}
+                  onDragLeave={handleDragLeave}
+                  onDrop={handleDrop}
+                >
+                  <input
+                    ref={fileInputRef}
+                    type="file"
+                    multiple
+                    accept=".pdf,.docx,.doc,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/msword"
+                    className="dropzone-input"
+                    onChange={handleFileInputChange}
+                    disabled={uploading}
+                  />
+                  <div className="dropzone-icon">
+                    {uploading ? <span className="spinner" /> : <UploadIcon />}
+                  </div>
+                  {uploading ? (
+                    <>
+                      <p className="dropzone-primary">Adding files…</p>
+                      <p className="dropzone-hint">{uploadProgressLabel}</p>
+                    </>
+                  ) : (
+                    <>
+                      <p className="dropzone-primary">
+                        Drop files or <span>browse</span>
+                      </p>
+                      <p className="dropzone-hint">
+                        PDF or Word · up to {MAX_FILE_SIZE_MB} MB each
+                      </p>
+                    </>
+                  )}
+                </div>
+
+                {uploadError && (
+                  <div className="banner banner-error" role="alert">
+                    <span>{uploadError}</span>
+                    <button
+                      type="button"
+                      className="banner-dismiss"
+                      aria-label="Dismiss error"
+                      onClick={() => setUploadError("")}
+                    >
+                      ×
+                    </button>
+                  </div>
+                )}
+
+                {uploadSuccess && (
+                  <div className="banner banner-success" role="status">
+                    <span>{uploadSuccess}</span>
+                    <button
+                      type="button"
+                      className="banner-dismiss"
+                      aria-label="Dismiss message"
+                      onClick={() => setUploadSuccess("")}
+                    >
+                      ×
+                    </button>
+                  </div>
+                )}
+
+                {docsError && (
+                  <div className="banner banner-error" role="alert">
+                    <span>{docsError}</span>
+                    <button
+                      type="button"
+                      className="banner-dismiss"
+                      aria-label="Dismiss error"
+                      onClick={() => setDocsError("")}
+                    >
+                      ×
+                    </button>
+                  </div>
+                )}
+
+                <div className="doc-section">
+                  {loadingDocs ? (
+                    <div className="empty-sidebar">Loading documents…</div>
+                  ) : documents.length === 0 ? (
+                    <div className="empty-sidebar">
+                      <strong>No documents yet</strong>
+                      Upload one or more PDF or Word files to get started.
+                    </div>
+                  ) : (
+                    <ul className="doc-list">
+                      {documents.map((doc) => {
+                        const isConfirming = confirmDeleteId === doc.id;
+                        const isDeleting = deletingId === doc.id;
+                        const isSelected = selectedDocId === doc.id;
+                        const ftype = getFileType(doc);
+                        const isWord = ftype === "docx" || ftype === "doc";
+                        return (
+                          <li
+                            key={doc.id}
+                            className={`doc-item${isSelected ? " is-selected" : ""}`}
+                          >
+                            <div className="doc-item-row">
+                              <div
+                                className={`doc-icon${isWord ? " is-word" : ""}`}
+                              >
+                                <FileIcon />
+                              </div>
+                              <button
+                                type="button"
+                                className="doc-meta-btn"
+                                title={
+                                  isSelected
+                                    ? "Click to search all documents"
+                                    : `Click to focus chat on ${doc.filename}`
+                                }
+                                onClick={() =>
+                                  setSelectedDocId((prev) =>
+                                    prev === doc.id ? null : doc.id
+                                  )
+                                }
+                              >
+                                <p className="doc-name" title={doc.filename}>
+                                  {doc.filename}
+                                </p>
+                                <p className="doc-details">
+                                  <span
+                                    className={`type-chip${
+                                      isWord ? " is-word" : ""
+                                    }`}
+                                  >
+                                    {ftype.toUpperCase()}
+                                  </span>{" "}
+                                  {doc.page_count}{" "}
+                                  {doc.page_count === 1 ? "page" : "pages"} ·{" "}
+                                  {formatFileSize(doc.file_size)}
+                                </p>
+                              </button>
+                              {!isConfirming && (
+                                <button
+                                  type="button"
+                                  className="icon-btn"
+                                  title="Delete document"
+                                  aria-label={`Delete ${doc.filename}`}
+                                  onClick={() => setConfirmDeleteId(doc.id)}
+                                >
+                                  <TrashIcon />
+                                </button>
+                              )}
+                            </div>
+
+                            {isConfirming && (
+                              <div className="confirm-bar">
+                                <span>Remove this document?</span>
+                                <div className="confirm-actions">
+                                  <button
+                                    type="button"
+                                    className="btn-xs"
+                                    disabled={isDeleting}
+                                    onClick={() => setConfirmDeleteId(null)}
+                                  >
+                                    Cancel
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="btn-xs danger"
+                                    disabled={isDeleting}
+                                    onClick={() => handleDeleteDocument(doc.id)}
+                                  >
+                                    {isDeleting ? "Deleting…" : "Delete"}
+                                  </button>
+                                </div>
+                              </div>
+                            )}
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  )}
+                </div>
+              </>
+            ) : (
+              <div className="doc-section">
+                <button
+                  type="button"
+                  className="new-chat-btn"
+                  onClick={handleNewChat}
+                  disabled={sending}
+                >
+                  <PlusIcon />
+                  <span>New chat</span>
+                </button>
+
+                {conversations.length === 0 ? (
+                  <div className="empty-sidebar">
+                    <strong>No saved chats yet</strong>
+                    Ask a question to start your first conversation.
+                  </div>
+                ) : (
+                  <ul className="doc-list">
+                    {conversations.map((conv) => {
+                      const isActive = activeConvId === conv.id;
+                      return (
+                        <li
+                          key={conv.id}
+                          className={`doc-item chat-history-item${
+                            isActive ? " is-selected" : ""
+                          }`}
+                        >
+                          <div className="doc-item-row">
                             <button
                               type="button"
-                              className="btn-xs"
-                              disabled={isDeleting}
-                              onClick={() => setConfirmDeleteId(null)}
+                              className="doc-meta-btn"
+                              onClick={() => handleOpenConversation(conv.id)}
                             >
-                              Cancel
+                              <p className="doc-name" title={conv.title}>
+                                {conv.title}
+                              </p>
+                              <p className="doc-details">
+                                {conv.message_count}{" "}
+                                {conv.message_count === 1
+                                  ? "message"
+                                  : "messages"}
+                              </p>
                             </button>
                             <button
                               type="button"
-                              className="btn-xs danger"
-                              disabled={isDeleting}
-                              onClick={() => handleDeleteDocument(doc.id)}
+                              className="icon-btn"
+                              title="Delete chat"
+                              aria-label={`Delete chat ${conv.title}`}
+                              onClick={() => handleDeleteConversation(conv.id)}
                             >
-                              {isDeleting ? "Deleting…" : "Delete"}
+                              <TrashIcon />
                             </button>
                           </div>
-                        </div>
-                      )}
-                    </li>
-                  );
-                })}
-              </ul>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                )}
+              </div>
             )}
-          </div>
-        </aside>
+          </aside>
+        )}
 
-        {/* Right Panel: RAG Chat */}
-        <section className="panel chat-panel" aria-label="Chat with your PDFs">
+        {/* Right Panel: Chat */}
+        <section className="panel chat-panel" aria-label="Chat">
           <div className="chat-header">
             <div className="chat-header-title">
               <ChatIcon size={17} />
@@ -1141,7 +1324,11 @@ export default function HomePage() {
                 </select>
               )}
               {searchMode === "ai" && (
-                <div className="segmented-toggle" role="group" aria-label="Search mode">
+                <div
+                  className="segmented-toggle"
+                  role="group"
+                  aria-label="Search mode"
+                >
                   <button
                     type="button"
                     className={`seg-btn${useAi ? " is-active" : ""}`}
@@ -1163,10 +1350,10 @@ export default function HomePage() {
                 <button
                   type="button"
                   className="btn-xs"
-                  onClick={clearChat}
+                  onClick={handleNewChat}
                   disabled={sending}
                 >
-                  Clear
+                  New chat
                 </button>
               )}
             </div>
@@ -1207,7 +1394,7 @@ export default function HomePage() {
                 )}
               </div>
             ) : (
-              messages.map((msg) => {
+              messages.map((msg, msgIndex) => {
                 if (msg.role === "user") {
                   return (
                     <div key={msg.id} className="chat-row chat-row-user">
@@ -1220,6 +1407,7 @@ export default function HomePage() {
 
                 const sources = Array.isArray(msg.sources) ? msg.sources : [];
                 const sourcesOpen = openSourcesByMsg.has(msg.id);
+                const isLastAssistant = msgIndex === messages.length - 1;
 
                 return (
                   <div key={msg.id} className="chat-row chat-row-assistant">
@@ -1233,6 +1421,21 @@ export default function HomePage() {
                           <SparkIcon /> T-arvis
                         </span>
                         <div className="meta-right">
+                          {isLastAssistant &&
+                            !msg.isStreaming &&
+                            !sending &&
+                            messages.length >= 2 && (
+                              <button
+                                type="button"
+                                className="copy-btn"
+                                title="Regenerate answer"
+                                aria-label="Regenerate answer"
+                                onClick={handleRegenerate}
+                              >
+                                <RefreshIcon />
+                                <span>Retry</span>
+                              </button>
+                            )}
                           {!msg.isStreaming && msg.content && !msg.isError && (
                             <button
                               type="button"
@@ -1269,15 +1472,20 @@ export default function HomePage() {
                           <span>Thinking…</span>
                         </div>
                       ) : (
-                        <p className="assistant-text">
-                          {msg.content}
+                        <MarkdownMessage
+                          content={msg.content}
+                          sources={sources}
+                          onCitationClick={(src) =>
+                            handleCitationClick(msg.id, src)
+                          }
+                        >
                           {msg.isStreaming && (
                             <span
                               className="stream-cursor"
                               aria-hidden="true"
                             />
                           )}
-                        </p>
+                        </MarkdownMessage>
                       )}
 
                       {sources.length > 0 && (
@@ -1311,6 +1519,8 @@ export default function HomePage() {
                               {sources.map((src, index) => {
                                 const chunkKey = `${msg.id}-${src.chunk_id}`;
                                 const isExpanded = expandedChunks.has(chunkKey);
+                                const isHighlighted =
+                                  highlightedSourceKey === chunkKey;
                                 const canExpand = Boolean(src.is_truncated);
                                 const textToShow =
                                   canExpand && !isExpanded
@@ -1319,10 +1529,11 @@ export default function HomePage() {
 
                                 return (
                                   <article
+                                    id={`src-${chunkKey}`}
                                     key={chunkKey}
                                     className={`source-card${
                                       index === 0 ? " result-card-top" : ""
-                                    }`}
+                                    }${isHighlighted ? " is-pulse" : ""}`}
                                   >
                                     <header className="result-card-header">
                                       <div className="result-source">
@@ -1382,11 +1593,26 @@ export default function HomePage() {
           </div>
 
           <form className="chat-composer" onSubmit={handleSubmit}>
+            {selectedDocObj && (
+              <div className="active-filter-row">
+                <span className="active-filter-chip">
+                  <span>Searching only: {selectedDocObj.filename}</span>
+                  <button
+                    type="button"
+                    aria-label="Clear document filter"
+                    onClick={() => setSelectedDocId(null)}
+                  >
+                    ×
+                  </button>
+                </span>
+              </div>
+            )}
             <div className="composer-row">
               <textarea
+                ref={composerRef}
                 rows={1}
                 className="composer-input"
-                aria-label="Ask a question about your PDFs"
+                aria-label="Ask a question about your documents"
                 placeholder={
                   messages.length > 0
                     ? "Ask a follow-up…"
@@ -1419,7 +1645,7 @@ export default function HomePage() {
               )}
             </div>
             <p className="composer-hint">
-              Enter to send · Shift+Enter for new line
+              Enter to send · Shift+Enter for new line · Ctrl+K to focus
             </p>
           </form>
         </section>

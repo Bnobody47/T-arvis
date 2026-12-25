@@ -113,6 +113,103 @@ _UNHELPFUL_REPLY_RE = re.compile(
     re.IGNORECASE,
 )
 
+_FOLLOWUP_REFERENT_RE = re.compile(
+    r"(?:\b(?:it|its|that|those|these|they|them|their|he|his|him|she|her|"
+    r"there|same|more|also|about\s+that|for\s+that|for\s+them|how\s+about|what\s+about)\b|"
+    r"እሱ|እሷ|የእሱ|የእሷ|እነሱ|ስለዚህ|ደግሞ|ተጨማሪ)",
+    re.IGNORECASE,
+)
+_REWRITE_STOP_WORDS: frozenset[str] = frozenset(
+    {
+        "what",
+        "whats",
+        "when",
+        "where",
+        "which",
+        "whom",
+        "from",
+        "about",
+        "with",
+        "does",
+        "this",
+        "that",
+        "these",
+        "those",
+        "have",
+        "many",
+        "much",
+        "how",
+        "tell",
+        "show",
+        "give",
+        "find",
+        "list",
+        "please",
+        "there",
+        "their",
+        "your",
+        "they",
+        "them",
+        "ምን",
+        "ምንድን",
+        "ነው",
+        "ናት",
+        "ናቸው",
+        "እና",
+        "ወይም",
+        "ስንት",
+        "መቼ",
+        "የት",
+        "እንዴት",
+    }
+)
+
+
+def rewrite_followup_query(
+    query: str,
+    history: Optional[list[dict[str, str]]] = None,
+) -> str:
+    """Zero-latency follow-up query enrichment for hybrid retrieval.
+
+    When a user asks a short referent question like "and how about for walls?"
+    after "what is the concrete curing time?", carries over key topic words from
+    the previous user turn so FTS + embeddings fetch the right document.
+    """
+    cleaned = (query or "").strip()
+    if not cleaned or not history:
+        return cleaned
+
+    words = cleaned.split()
+    looks_like_followup = len(words) <= 9 and bool(_FOLLOWUP_REFERENT_RE.search(cleaned))
+    if not looks_like_followup:
+        return cleaned
+
+    prev_user_query = ""
+    for turn in reversed(history):
+        if str(turn.get("role", "")).strip().lower() == "user":
+            candidate = str(turn.get("content", "")).strip()
+            if candidate and candidate.lower() != cleaned.lower():
+                prev_user_query = candidate
+                break
+
+    if not prev_user_query:
+        return cleaned
+
+    current_lower = cleaned.lower()
+    carry_terms: list[str] = []
+    for tok in re.findall(r"[A-Za-z0-9\u1200-\u137F]{3,}", prev_user_query):
+        low = tok.lower()
+        if low in _REWRITE_STOP_WORDS or low in current_lower:
+            continue
+        if tok not in carry_terms:
+            carry_terms.append(tok)
+        if len(carry_terms) >= 5:
+            break
+
+    if not carry_terms:
+        return cleaned
+    return f"{cleaned} {' '.join(carry_terms)}"
+
 
 def _is_unhelpful_reply(role: str, content: str) -> bool:
     """Drop prior 'not found' or refusal replies so small LLMs don't parrot them."""
