@@ -13,14 +13,47 @@ from __future__ import annotations
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 import re
+import threading
 from typing import Any, Optional
 
+import numpy as np
 import psycopg
 from psycopg.errors import UniqueViolation
 from psycopg.rows import dict_row
 
 import config
 from pdf_utils import extract_best_snippet
+
+# Thread-safe in-memory cache of L2-normalized float32 embeddings (Option A hybrid search).
+_VECTOR_CACHE_LOCK = threading.Lock()
+_VECTOR_CACHE: dict[str, Any] = {
+    "model_name": None,
+    "chunk_ids": None,
+    "doc_ids": None,
+    "matrix": None,
+}
+
+
+def invalidate_vector_cache() -> None:
+    """Clear the cached embedding matrix after uploads, deletes, or backfills."""
+    with _VECTOR_CACHE_LOCK:
+        _VECTOR_CACHE["model_name"] = None
+        _VECTOR_CACHE["chunk_ids"] = None
+        _VECTOR_CACHE["doc_ids"] = None
+        _VECTOR_CACHE["matrix"] = None
+
+
+def _normalize_vector(vec: Sequence[float]) -> np.ndarray:
+    arr = np.asarray(vec, dtype=np.float32)
+    norm = float(np.linalg.norm(arr))
+    if norm > 0.0:
+        arr = arr / norm
+    return arr
+
+
+def encode_vector(vec: Sequence[float]) -> bytes:
+    """Pack an L2-normalized float32 vector into compact bytes for PostgreSQL BYTEA."""
+    return _normalize_vector(vec).tobytes()
 
 
 class DuplicateDocumentError(Exception):
@@ -120,6 +153,25 @@ def init_db() -> None:
                     ON documents (created_at DESC);
                     """
                 )
+                # Extension-free BYTEA float32 embedding store (Option A hybrid search).
+                # Requires zero pgvector extension and cascades cleanly with chunks.
+                cur.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS chunk_embeddings_local (
+                        chunk_id INTEGER PRIMARY KEY REFERENCES chunks(id) ON DELETE CASCADE,
+                        model_name TEXT NOT NULL,
+                        dim INTEGER NOT NULL,
+                        vector BYTEA NOT NULL,
+                        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                    );
+                    """
+                )
+                cur.execute(
+                    """
+                    CREATE INDEX IF NOT EXISTS idx_chunk_embeddings_local_model
+                    ON chunk_embeddings_local (model_name);
+                    """
+                )
             if config.is_vector_search_enabled():
                 init_ai_schema(conn)
 
@@ -129,9 +181,11 @@ def reset_database() -> None:
     with get_connection() as conn:
         with conn.transaction():
             with conn.cursor() as cur:
+                cur.execute("DROP TABLE IF EXISTS chunk_embeddings_local CASCADE;")
                 cur.execute("DROP TABLE IF EXISTS chunk_embeddings CASCADE;")
                 cur.execute("DROP TABLE IF EXISTS chunks CASCADE;")
                 cur.execute("DROP TABLE IF EXISTS documents CASCADE;")
+    invalidate_vector_cache()
     init_db()
 
 
@@ -178,8 +232,9 @@ def save_document_with_chunks(
     chunks: Sequence[dict[str, Any]],
     embeddings: Optional[Sequence[Sequence[float]]] = None,
     file_type: str = "pdf",
+    embedding_model: Optional[str] = None,
 ) -> dict[str, Any]:
-    """Atomically insert a document and all of its chunks in one transaction."""
+    """Atomically insert a document, its chunks, and optional local/pgvector embeddings."""
     try:
         with get_connection() as conn:
             with conn.transaction():
@@ -202,10 +257,11 @@ def save_document_with_chunks(
                     assert doc_row is not None
                     document_id = doc_row["id"]
 
-                    chunk_ids: list[int] = []
-                    if config.is_vector_search_enabled() and embeddings is not None:
-                        if len(embeddings) != len(chunks):
-                            raise ValueError("embeddings length must match chunks length.")
+                    if embeddings is not None and len(embeddings) != len(chunks):
+                        raise ValueError("embeddings length must match chunks length.")
+
+                    if embeddings is not None and chunks:
+                        chunk_ids: list[int] = []
                         for chunk in chunks:
                             cur.execute(
                                 """
@@ -224,21 +280,45 @@ def save_document_with_chunks(
                             assert inserted is not None
                             chunk_ids.append(inserted["id"])
 
-                        embedding_rows = [
-                            {
-                                "chunk_id": chunk_id,
-                                "embedding": list(vec),
-                                "model_name": config.EMBEDDING_MODEL,
-                            }
-                            for chunk_id, vec in zip(chunk_ids, embeddings)
-                        ]
-                        cur.executemany(
-                            """
-                            INSERT INTO chunk_embeddings (chunk_id, embedding, model_name)
-                            VALUES (%(chunk_id)s, %(embedding)s, %(model_name)s);
-                            """,
-                            embedding_rows,
-                        )
+                        if config.is_vector_search_enabled():
+                            embedding_rows = [
+                                {
+                                    "chunk_id": chunk_id,
+                                    "embedding": list(vec),
+                                    "model_name": embedding_model or config.EMBEDDING_MODEL,
+                                }
+                                for chunk_id, vec in zip(chunk_ids, embeddings)
+                            ]
+                            cur.executemany(
+                                """
+                                INSERT INTO chunk_embeddings (chunk_id, embedding, model_name)
+                                VALUES (%(chunk_id)s, %(embedding)s, %(model_name)s);
+                                """,
+                                embedding_rows,
+                            )
+                        else:
+                            model_name = embedding_model or config.EMBEDDING_MODEL
+                            local_rows = [
+                                {
+                                    "chunk_id": chunk_id,
+                                    "model_name": model_name,
+                                    "dim": len(vec),
+                                    "vector": encode_vector(vec),
+                                }
+                                for chunk_id, vec in zip(chunk_ids, embeddings)
+                            ]
+                            cur.executemany(
+                                """
+                                INSERT INTO chunk_embeddings_local (chunk_id, model_name, dim, vector)
+                                VALUES (%(chunk_id)s, %(model_name)s, %(dim)s, %(vector)s)
+                                ON CONFLICT (chunk_id) DO UPDATE SET
+                                    model_name = EXCLUDED.model_name,
+                                    dim = EXCLUDED.dim,
+                                    vector = EXCLUDED.vector,
+                                    created_at = NOW();
+                                """,
+                                local_rows,
+                            )
                     elif chunks:
                         chunk_rows = [
                             {
@@ -259,13 +339,15 @@ def save_document_with_chunks(
 
                     result = dict(doc_row)
                     result["chunk_count"] = len(chunks)
+                    result["embedded_count"] = len(embeddings) if embeddings is not None else 0
+                    invalidate_vector_cache()
                     return result
     except UniqueViolation as exc:
-        raise DuplicateDocumentError("This PDF has already been uploaded.") from exc
+        raise DuplicateDocumentError("This document has already been uploaded.") from exc
 
 
 def delete_document(document_id: int) -> bool:
-    """Delete a document (cascading its chunks). Returns True if a row was removed."""
+    """Delete a document (cascading its chunks & embeddings). Returns True if removed."""
     with get_connection() as conn:
         with conn.transaction():
             with conn.cursor() as cur:
@@ -273,7 +355,10 @@ def delete_document(document_id: int) -> bool:
                     "DELETE FROM documents WHERE id = %(document_id)s RETURNING id;",
                     {"document_id": document_id},
                 )
-                return cur.fetchone() is not None
+                deleted = cur.fetchone() is not None
+    if deleted:
+        invalidate_vector_cache()
+    return deleted
 
 
 def search_chunks_keyword(
@@ -502,3 +587,317 @@ def get_ai_fallback_chunks(
                 rows = cur.fetchall()
 
     return [_format_fallback_row(row) for row in rows]
+
+
+def save_chunk_embeddings(
+    chunk_vectors: Sequence[tuple[int, Sequence[float]]],
+    model_name: str,
+) -> int:
+    """Upsert L2-normalized float32 embeddings into chunk_embeddings_local."""
+    if not chunk_vectors:
+        return 0
+    rows = [
+        {
+            "chunk_id": int(chunk_id),
+            "model_name": model_name,
+            "dim": len(vec),
+            "vector": encode_vector(vec),
+        }
+        for chunk_id, vec in chunk_vectors
+    ]
+    with get_connection() as conn:
+        with conn.transaction():
+            with conn.cursor() as cur:
+                cur.executemany(
+                    """
+                    INSERT INTO chunk_embeddings_local (chunk_id, model_name, dim, vector)
+                    VALUES (%(chunk_id)s, %(model_name)s, %(dim)s, %(vector)s)
+                    ON CONFLICT (chunk_id) DO UPDATE SET
+                        model_name = EXCLUDED.model_name,
+                        dim = EXCLUDED.dim,
+                        vector = EXCLUDED.vector,
+                        created_at = NOW();
+                    """,
+                    rows,
+                )
+    invalidate_vector_cache()
+    return len(rows)
+
+
+def get_unembedded_chunks(
+    model_name: str,
+    limit: int = 500,
+) -> list[dict[str, Any]]:
+    """Return chunks missing an embedding for `model_name`."""
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT c.id, c.content
+                FROM chunks c
+                LEFT JOIN chunk_embeddings_local e
+                  ON e.chunk_id = c.id AND e.model_name = %(model_name)s::text
+                WHERE e.chunk_id IS NULL
+                ORDER BY c.id ASC
+                LIMIT %(limit)s::integer;
+                """,
+                {"model_name": model_name, "limit": int(limit)},
+            )
+            return [dict(row) for row in cur.fetchall()]
+
+
+def get_embedding_stats(model_name: str) -> dict[str, Any]:
+    """Return total/embedded/missing chunk counts for the local embedding store."""
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT COUNT(*)::integer AS cnt FROM chunks;")
+            total = int(cur.fetchone()["cnt"])
+            cur.execute(
+                """
+                SELECT COUNT(*)::integer AS cnt
+                FROM chunk_embeddings_local
+                WHERE model_name = %(model_name)s::text;
+                """,
+                {"model_name": model_name},
+            )
+            embedded = int(cur.fetchone()["cnt"])
+    return {
+        "model": model_name,
+        "total_chunks": total,
+        "embedded_chunks": embedded,
+        "missing_chunks": max(0, total - embedded),
+    }
+
+
+def _load_vector_cache(model_name: str) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Load and cache all normalized chunk vectors for `model_name` as a NumPy matrix."""
+    with _VECTOR_CACHE_LOCK:
+        if (
+            _VECTOR_CACHE["model_name"] == model_name
+            and _VECTOR_CACHE["matrix"] is not None
+        ):
+            return (
+                _VECTOR_CACHE["chunk_ids"],
+                _VECTOR_CACHE["doc_ids"],
+                _VECTOR_CACHE["matrix"],
+            )
+
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT e.chunk_id, c.document_id, e.dim, e.vector
+                FROM chunk_embeddings_local e
+                JOIN chunks c ON c.id = e.chunk_id
+                WHERE e.model_name = %(model_name)s::text
+                ORDER BY e.chunk_id ASC;
+                """,
+                {"model_name": model_name},
+            )
+            rows = cur.fetchall()
+
+    if not rows:
+        empty_ids = np.empty(0, dtype=np.int64)
+        empty_mat = np.empty((0, 0), dtype=np.float32)
+        with _VECTOR_CACHE_LOCK:
+            _VECTOR_CACHE["model_name"] = model_name
+            _VECTOR_CACHE["chunk_ids"] = empty_ids
+            _VECTOR_CACHE["doc_ids"] = empty_ids
+            _VECTOR_CACHE["matrix"] = empty_mat
+        return empty_ids, empty_ids, empty_mat
+
+    target_dim = int(rows[0]["dim"])
+    valid_rows = [r for r in rows if int(r["dim"]) == target_dim]
+    chunk_ids = np.asarray([int(r["chunk_id"]) for r in valid_rows], dtype=np.int64)
+    doc_ids = np.asarray([int(r["document_id"]) for r in valid_rows], dtype=np.int64)
+    raw_bytes = b"".join(bytes(r["vector"]) for r in valid_rows)
+    matrix = np.frombuffer(raw_bytes, dtype=np.float32).reshape(len(valid_rows), target_dim)
+
+    with _VECTOR_CACHE_LOCK:
+        _VECTOR_CACHE["model_name"] = model_name
+        _VECTOR_CACHE["chunk_ids"] = chunk_ids
+        _VECTOR_CACHE["doc_ids"] = doc_ids
+        _VECTOR_CACHE["matrix"] = matrix
+
+    return chunk_ids, doc_ids, matrix
+
+
+def get_chunks_by_ids(chunk_ids: Sequence[int]) -> dict[int, dict[str, Any]]:
+    """Hydrate chunk + document metadata for a set of chunk IDs."""
+    if not chunk_ids:
+        return {}
+    ids_list = [int(cid) for cid in chunk_ids]
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT
+                    c.id,
+                    c.document_id,
+                    d.filename,
+                    d.file_type,
+                    c.page_number,
+                    c.chunk_index,
+                    c.content
+                FROM chunks c
+                JOIN documents d ON d.id = c.document_id
+                WHERE c.id = ANY(%(chunk_ids)s::integer[]);
+                """,
+                {"chunk_ids": ids_list},
+            )
+            rows = cur.fetchall()
+    return {int(row["id"]): _format_fallback_row(row) for row in rows}
+
+
+def search_chunks_semantic(
+    query_vector: Sequence[float],
+    model_name: str,
+    limit: int = 10,
+    document_id: Optional[int] = None,
+    min_score: float = 0.0,
+) -> list[dict[str, Any]]:
+    """Fast in-memory NumPy cosine similarity search over cached normalized vectors."""
+    if limit <= 0:
+        return []
+
+    chunk_ids, doc_ids, matrix = _load_vector_cache(model_name)
+    if matrix.size == 0:
+        return []
+
+    q_vec = _normalize_vector(query_vector)
+    if q_vec.shape[0] != matrix.shape[1]:
+        return []
+
+    if document_id is not None:
+        mask = doc_ids == int(document_id)
+        if not np.any(mask):
+            return []
+        cand_ids = chunk_ids[mask]
+        cand_matrix = matrix[mask]
+    else:
+        cand_ids = chunk_ids
+        cand_matrix = matrix
+
+    scores = cand_matrix @ q_vec
+    if min_score > 0.0:
+        valid = scores >= min_score
+        if not np.any(valid):
+            return []
+        cand_ids = cand_ids[valid]
+        scores = scores[valid]
+
+    k = min(limit, len(scores))
+    top_idx = np.argpartition(scores, -k)[-k:]
+    top_idx = top_idx[np.argsort(scores[top_idx])[::-1]]
+
+    selected_ids = [int(cand_ids[i]) for i in top_idx]
+    hydrated = get_chunks_by_ids(selected_ids)
+
+    results: list[dict[str, Any]] = []
+    for i in top_idx:
+        cid = int(cand_ids[i])
+        item = hydrated.get(cid)
+        if item is None:
+            continue
+        item["semantic_score"] = float(scores[i])
+        item["match_type"] = "semantic"
+        results.append(item)
+    return results
+
+
+def fuse_hybrid_results(
+    keyword_results: list[dict[str, Any]],
+    semantic_results: list[dict[str, Any]],
+    limit: int = config.SEARCH_TOP_K,
+    rrf_k: int = config.HYBRID_RRF_K,
+    filter_weak_matches: bool = True,
+) -> list[dict[str, Any]]:
+    """Combine PostgreSQL FTS and semantic vector hits using Reciprocal Rank Fusion."""
+    merged: dict[int, dict[str, Any]] = {}
+    rrf_scores: dict[int, float] = {}
+    has_kw: set[int] = set()
+    has_sem: set[int] = set()
+
+    for rank, item in enumerate(keyword_results, start=1):
+        cid = int(item["chunk_id"])
+        copy = dict(item)
+        copy.setdefault("semantic_score", None)
+        merged[cid] = copy
+        has_kw.add(cid)
+        term_bonus = min(int(item.get("matched_terms") or 0), 5) * 0.0015
+        rrf_scores[cid] = rrf_scores.get(cid, 0.0) + (1.0 / (rrf_k + rank)) + term_bonus
+
+    for rank, item in enumerate(semantic_results, start=1):
+        cid = int(item["chunk_id"])
+        sem_score = float(item.get("semantic_score") or 0.0)
+        has_sem.add(cid)
+        if cid in merged:
+            merged[cid]["semantic_score"] = sem_score
+        else:
+            copy = dict(item)
+            copy.setdefault("matched_terms", 0)
+            merged[cid] = copy
+        rrf_scores[cid] = rrf_scores.get(cid, 0.0) + (1.0 / (rrf_k + rank)) + (sem_score * 0.003)
+
+    ranked_ids = sorted(
+        merged.keys(),
+        key=lambda cid: (
+            rrf_scores[cid],
+            int(merged[cid].get("matched_terms") or 0),
+            float(merged[cid].get("semantic_score") or 0.0),
+        ),
+        reverse=True,
+    )
+
+    results: list[dict[str, Any]] = []
+    for cid in ranked_ids:
+        item = merged[cid]
+        if cid in has_kw and cid in has_sem:
+            item["match_type"] = "hybrid"
+        elif cid in has_kw:
+            item["match_type"] = "keyword"
+        else:
+            item["match_type"] = "semantic"
+        item["rrf_score"] = float(rrf_scores[cid])
+        results.append(item)
+
+    if filter_weak_matches and len(results) > 1:
+        top = results[0]
+        top_doc_id = top["document_id"]
+        best_hits = int(top.get("matched_terms") or 0)
+        best_sem = float(top.get("semantic_score") or 0.0)
+
+        # Keep strong hybrid/keyword matches strictly pure across unrelated documents.
+        if best_hits >= 2:
+            min_hits = max(2, best_hits - 1)
+            filtered = [
+                item
+                for item in results
+                if (
+                    item["match_type"] == "hybrid"
+                    and (
+                        item["document_id"] == top_doc_id
+                        or int(item.get("matched_terms") or 0) >= min_hits
+                    )
+                )
+                or int(item.get("matched_terms") or 0) >= min_hits
+                or (
+                    item["document_id"] == top_doc_id
+                    and item["match_type"] == "semantic"
+                    and float(item.get("semantic_score") or 0.0) >= best_sem * 0.85
+                )
+            ]
+            if filtered:
+                results = filtered
+        elif top["match_type"] == "semantic" and best_sem > 0.0:
+            filtered = [
+                item
+                for item in results
+                if item["match_type"] == "hybrid"
+                or item["document_id"] == top_doc_id
+                or float(item.get("semantic_score") or 0.0) >= best_sem * 0.88
+            ]
+            if filtered:
+                results = filtered
+
+    return results[:limit]

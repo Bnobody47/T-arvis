@@ -97,11 +97,15 @@ if CHUNK_OVERLAP >= CHUNK_SIZE:
 # CORS
 CORS_ORIGINS: list[str] = _parse_origins(os.getenv("CORS_ORIGINS"))
 
-# Optional AI / Ollama settings.
-# These are never contacted when SEARCH_MODE == "keyword".
-# In SEARCH_MODE == "ai", the app uses PostgreSQL FTS + Ollama by default
-# (no pgvector or embedding model required). Set ENABLE_VECTOR_SEARCH=true
-# only if you later enable pgvector embeddings.
+# Hybrid & Vector Search settings.
+# Option A (default in AI mode): extension-free BYTEA float32 embeddings stored
+# inside PostgreSQL + in-memory NumPy cosine similarity + RRF fusion (no pgvector needed).
+ENABLE_HYBRID_SEARCH: bool = _parse_bool("ENABLE_HYBRID_SEARCH", default=True)
+HYBRID_RRF_K: int = _parse_positive_int("HYBRID_RRF_K", 60)
+HYBRID_MIN_SEMANTIC_SCORE: float = _parse_positive_float("HYBRID_MIN_SEMANTIC_SCORE", 0.42)
+EMBEDDING_BATCH_SIZE: int = _parse_positive_int("EMBEDDING_BATCH_SIZE", 16)
+
+# Optional pgvector opt-in (keep false on Windows without pgvector extension).
 ENABLE_VECTOR_SEARCH: bool = _parse_bool("ENABLE_VECTOR_SEARCH", default=False)
 OLLAMA_BASE_URL: str = (os.getenv("OLLAMA_BASE_URL") or "http://localhost:11434").strip()
 OLLAMA_MODEL: str = (os.getenv("OLLAMA_MODEL") or "llama3.2:3b").strip()
@@ -112,7 +116,7 @@ OLLAMA_NUM_CTX: int = _parse_positive_int("OLLAMA_NUM_CTX", 1536)
 OLLAMA_NUM_PREDICT: int = _parse_positive_int("OLLAMA_NUM_PREDICT", 220)
 # Keep AI prompt context compact so small local models (e.g. llama3.2:1b) stay accurate.
 AI_MAX_CONTEXT_PASSAGES: int = _parse_positive_int("AI_MAX_CONTEXT_PASSAGES", 2)
-EMBEDDING_MODEL: str | None = os.getenv("EMBEDDING_MODEL") or None
+EMBEDDING_MODEL: str = (os.getenv("EMBEDDING_MODEL") or "nomic-embed-text").strip()
 EMBEDDING_DIM: int = _parse_positive_int("EMBEDDING_DIM", 768)
 OPENAI_API_KEY: str | None = os.getenv("OPENAI_API_KEY") or None
 
@@ -122,6 +126,11 @@ def is_ai_mode() -> bool:
     return SEARCH_MODE == "ai"
 
 
+def is_hybrid_search_enabled() -> bool:
+    """Return True when extension-free PostgreSQL FTS + embedding RRF is active."""
+    return is_ai_mode() and ENABLE_HYBRID_SEARCH and not ENABLE_VECTOR_SEARCH
+
+
 def is_vector_search_enabled() -> bool:
-    """Return True only when both AI mode and pgvector embeddings are enabled."""
+    """Return True only when both AI mode and pgvector extension are enabled."""
     return is_ai_mode() and ENABLE_VECTOR_SEARCH

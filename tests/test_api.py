@@ -911,3 +911,113 @@ def test_knowledge_base_100_page_pdf_and_workers_docx_isolation(
     assert len(s_results) >= 1
     assert all(r["filename"] == "Workers_Handbook.docx" for r in s_results)
     assert s_results[0]["page_number"] == 2
+
+
+def test_option_a_hybrid_search_bytea_cache_rrf_and_isolation(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Upload two separate docs: Construction PDF + HR/Leave Word docx
+    c_pdf = _build_pdf_bytes(
+        ["Reinforced concrete foundation curing requires 28 days before structural loading."]
+    )
+    hr_docx = _build_docx_bytes(
+        "<w:p><w:r><w:t>Full-time staff receive 16 days of annual leave every calendar year.</w:t></w:r></w:p>"
+    )
+    assert (
+        client.post(
+            "/upload",
+            files={"file": ("Construction.pdf", io.BytesIO(c_pdf), "application/pdf")},
+        ).status_code
+        == 201
+    )
+    assert (
+        client.post(
+            "/upload",
+            files={
+                "file": (
+                    "HR_Benefits.docx",
+                    io.BytesIO(hr_docx),
+                    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                )
+            },
+        ).status_code
+        == 201
+    )
+
+    # Enable Option A hybrid mode without pgvector
+    monkeypatch.setattr(config, "SEARCH_MODE", "ai")
+    monkeypatch.setattr(config, "ENABLE_HYBRID_SEARCH", True)
+    monkeypatch.setattr(config, "ENABLE_VECTOR_SEARCH", False)
+    monkeypatch.setattr(config, "EMBEDDING_MODEL", "nomic-embed-text")
+    ai_service.clear_query_embedding_cache()
+
+    # Deterministic 4-dim orthogonal embeddings simulating semantic meaning
+    # axis 0 = concrete/building, axis 1 = vacation/annual leave
+    def _fake_embed(texts: list[str], *, is_query: bool = False) -> list[list[float]]:
+        out: list[list[float]] = []
+        for t in texts:
+            low = t.lower()
+            if any(w in low for w in ("concrete", "slab", "foundation", "building")):
+                out.append([1.0, 0.0, 0.0, 0.0])
+            elif any(w in low for w in ("annual leave", "vacation", "paid time off", "holiday")):
+                out.append([0.0, 1.0, 0.0, 0.0])
+            else:
+                out.append([0.0, 0.0, 1.0, 0.0])
+        return out
+
+    monkeypatch.setattr(ai_service, "generate_embeddings", _fake_embed)
+
+    # Before backfill: missing_chunks == 2
+    st_before = client.get("/embeddings/status").json()
+    assert st_before["enabled"] is True
+    assert st_before["total_chunks"] == 2
+    assert st_before["embedded_chunks"] == 0
+    assert st_before["missing_chunks"] == 2
+
+    # Backfill persists BYTEA float32 vectors in PostgreSQL without pgvector
+    bf = client.post("/embeddings/backfill")
+    assert bf.status_code == 200
+    assert bf.json()["indexed_now"] == 2
+    assert bf.json()["missing_chunks"] == 0
+
+    # Pure synonym query ("vacation time") has 0 literal FTS hits, yet semantic finds HR_Benefits.docx!
+    class _FakeResp:
+        status_code = 200
+
+        def raise_for_status(self) -> None:
+            pass
+
+        def json(self) -> dict:
+            return {"message": {"content": "Full-time staff get 16 days [HR_Benefits.docx, Page 1]."}}
+
+    monkeypatch.setattr(httpx, "post", lambda *_a, **_kw: _FakeResp())
+
+    syn_resp = client.post(
+        "/search",
+        json={"query": "vacation holiday allowance", "use_ai": True},
+    )
+    assert syn_resp.status_code == 200
+    syn_data = syn_resp.json()
+    assert syn_data["retrieval_mode"] == "semantic"
+    assert len(syn_data["results"]) == 1
+    assert syn_data["results"][0]["filename"] == "HR_Benefits.docx"
+    assert syn_data["results"][0]["match_type"] == "semantic"
+    assert syn_data["results"][0]["semantic_score"] > 0.99
+
+    # Combined exact + semantic query -> "hybrid" match strictly isolated to Construction.pdf!
+    hyb_resp = client.post(
+        "/search",
+        json={"query": "concrete foundation curing", "use_ai": True},
+    )
+    assert hyb_resp.status_code == 200
+    hyb_data = hyb_resp.json()
+    assert hyb_data["retrieval_mode"] == "hybrid"
+    assert len(hyb_data["results"]) == 1
+    assert hyb_data["results"][0]["filename"] == "Construction.pdf"
+    assert hyb_data["results"][0]["match_type"] == "hybrid"
+
+    # Confirm pgvector extension is still NOT required or installed
+    with db.get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT extname FROM pg_extension WHERE extname = 'vector';")
+            assert cur.fetchone() is None

@@ -13,6 +13,7 @@ requested. Optional embedding hooks remain preserved for future vector search
 from __future__ import annotations
 
 from collections.abc import Iterator
+from functools import lru_cache
 from typing import Any, Optional
 import json
 import re
@@ -49,11 +50,12 @@ def _model_matches(installed_names: list[str], target_model: str) -> bool:
 
 
 def check_ollama_status(timeout_seconds: float = 2.5) -> dict[str, Any]:
-    """Check whether Ollama is reachable and the configured model is pulled."""
+    """Check whether Ollama is reachable and chat + embedding models are pulled."""
     import httpx
 
     base_url = config.OLLAMA_BASE_URL.rstrip("/")
     model = config.OLLAMA_MODEL
+    embedding_model = config.EMBEDDING_MODEL
 
     try:
         response = httpx.get(f"{base_url}/api/tags", timeout=timeout_seconds)
@@ -65,14 +67,24 @@ def check_ollama_status(timeout_seconds: float = 2.5) -> dict[str, Any]:
             if entry.get("name")
         ]
         model_installed = _model_matches(installed, model)
-        error = None
+        embedding_installed = (
+            _model_matches(installed, embedding_model) if embedding_model else False
+        )
+        missing_parts: list[str] = []
         if not model_installed:
-            error = f"Model '{model}' is not pulled yet. Run: ollama pull {model}"
+            missing_parts.append(f"ollama pull {model}")
+        if config.is_hybrid_search_enabled() and not embedding_installed:
+            missing_parts.append(f"ollama pull {embedding_model}")
+        error = None
+        if missing_parts:
+            error = f"Model not pulled yet. Run: {' && '.join(missing_parts)}"
         return {
             "available": True,
             "base_url": base_url,
             "model": model,
             "model_installed": model_installed,
+            "embedding_model": embedding_model,
+            "embedding_model_installed": embedding_installed,
             "installed_models": installed,
             "error": error,
         }
@@ -82,6 +94,8 @@ def check_ollama_status(timeout_seconds: float = 2.5) -> dict[str, Any]:
             "base_url": base_url,
             "model": model,
             "model_installed": False,
+            "embedding_model": embedding_model,
+            "embedding_model_installed": False,
             "installed_models": [],
             "error": (
                 f"Ollama is not reachable at {base_url}. "
@@ -352,28 +366,93 @@ def answer_with_ollama(
         }
 
 
-def generate_embeddings(texts: list[str]) -> list[list[float]]:
-    """Optional hook for future pgvector semantic search (ENABLE_VECTOR_SEARCH=true)."""
-    if not config.is_vector_search_enabled():
+def _apply_embedding_prefix(text: str, *, is_query: bool) -> str:
+    """Apply official nomic-embed-text task prefixes for higher retrieval accuracy."""
+    model_lower = (config.EMBEDDING_MODEL or "").lower()
+    if "nomic" in model_lower:
+        prefix = "search_query: " if is_query else "search_document: "
+        return prefix + text
+    return text
+
+
+def generate_embeddings(
+    texts: list[str],
+    *,
+    is_query: bool = False,
+) -> list[list[float]]:
+    """Generate embeddings via Ollama /api/embed in batches (Option A hybrid or pgvector)."""
+    if not (config.is_hybrid_search_enabled() or config.is_vector_search_enabled()):
         raise RuntimeError(
-            "Embedding generation is disabled unless SEARCH_MODE=ai and "
-            "ENABLE_VECTOR_SEARCH=true."
+            "Embedding generation is disabled while SEARCH_MODE='keyword'."
         )
+    if not texts:
+        return []
     if not config.EMBEDDING_MODEL:
-        raise RuntimeError(
-            "EMBEDDING_MODEL must be configured when ENABLE_VECTOR_SEARCH=true."
-        )
+        raise RuntimeError("EMBEDDING_MODEL must be configured for embeddings.")
 
     import httpx
 
-    endpoint = f"{config.OLLAMA_BASE_URL.rstrip('/')}/api/embed"
-    response = httpx.post(
-        endpoint,
-        json={"model": config.EMBEDDING_MODEL, "input": texts},
-        timeout=60.0,
-    )
-    response.raise_for_status()
-    return response.json()["embeddings"]
+    base_url = config.OLLAMA_BASE_URL.rstrip("/")
+    endpoint = f"{base_url}/api/embed"
+    batch_size = max(1, int(config.EMBEDDING_BATCH_SIZE))
+    all_vectors: list[list[float]] = []
+
+    try:
+        for start in range(0, len(texts), batch_size):
+            batch = [
+                _apply_embedding_prefix(str(t), is_query=is_query)
+                for t in texts[start : start + batch_size]
+            ]
+            response = httpx.post(
+                endpoint,
+                json={
+                    "model": config.EMBEDDING_MODEL,
+                    "input": batch,
+                    "keep_alive": config.OLLAMA_KEEP_ALIVE,
+                },
+                timeout=60.0,
+            )
+            if response.status_code == 404:
+                raise OllamaError(
+                    f"Embedding model '{config.EMBEDDING_MODEL}' not found. "
+                    f"Run: ollama pull {config.EMBEDDING_MODEL}"
+                )
+            response.raise_for_status()
+            vectors = response.json().get("embeddings") or []
+            if len(vectors) != len(batch):
+                raise OllamaError(
+                    f"Ollama returned {len(vectors)} embeddings for {len(batch)} inputs."
+                )
+            all_vectors.extend(vectors)
+    except OllamaError:
+        raise
+    except httpx.ConnectError as exc:
+        raise OllamaError(
+            f"Ollama is not running at {base_url}. "
+            f"Start Ollama and run: ollama pull {config.EMBEDDING_MODEL}"
+        ) from exc
+    except httpx.HTTPError as exc:
+        raise OllamaError(f"Embedding request to Ollama failed: {exc}") from exc
+
+    return all_vectors
+
+
+@lru_cache(maxsize=64)
+def _embed_query_cached_impl(query: str, model_name: str) -> tuple[float, ...]:
+    _ = model_name  # Part of cache key so model switches invalidate cleanly.
+    vectors = generate_embeddings([query], is_query=True)
+    return tuple(float(v) for v in vectors[0])
+
+
+def embed_query_cached(query: str) -> list[float]:
+    """Return a cached embedding vector for a normalized user query."""
+    key = " ".join((query or "").strip().lower().split())
+    return list(_embed_query_cached_impl(key, config.EMBEDDING_MODEL))
+
+
+def clear_query_embedding_cache() -> None:
+    """Clear the LRU cache for query embeddings."""
+    _embed_query_cached_impl.cache_clear()
 
 
 def search_chunks_ai(

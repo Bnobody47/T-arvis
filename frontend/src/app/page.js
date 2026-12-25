@@ -14,10 +14,65 @@ const HL_START = "[[HL]]";
 const HL_END = "[[/HL]]";
 
 const STARTER_PROMPTS = [
-  "Summarize the main details in my documents",
+  "Summarize the key details in my documents",
   "What is the name, email, or phone number?",
-  "What key rules, specs, or schedules are listed?",
+  "What projects, skills, or rules are mentioned?",
 ];
+
+function CopyIcon() {
+  return (
+    <svg
+      width="13"
+      height="13"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <rect x="9" y="9" width="13" height="13" rx="2" ry="2" />
+      <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+    </svg>
+  );
+}
+
+function SparkIcon() {
+  return (
+    <svg
+      width="13"
+      height="13"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M12 3l1.9 5.8a2 2 0 0 0 1.3 1.3L21 12l-5.8 1.9a2 2 0 0 0-1.3 1.3L12 21l-1.9-5.8a2 2 0 0 0-1.3-1.3L3 12l5.8-1.9a2 2 0 0 0 1.3-1.3L12 3z" />
+    </svg>
+  );
+}
+
+function CheckIcon() {
+  return (
+    <svg
+      width="13"
+      height="13"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2.4"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <polyline points="20 6 9 17 4 12" />
+    </svg>
+  );
+}
 
 function getFileType(docOrFilename) {
   if (typeof docOrFilename === "object" && docOrFilename?.file_type) {
@@ -227,6 +282,12 @@ export default function HomePage() {
   const [searchMode, setSearchMode] = useState("keyword");
   const [aiStatus, setAiStatus] = useState(null);
   const [aiModel, setAiModel] = useState("");
+  const [embeddingModel, setEmbeddingModel] = useState("");
+  const [hybridEnabled, setHybridEnabled] = useState(false);
+  const [embedStats, setEmbedStats] = useState(null);
+  const [indexingVectors, setIndexingVectors] = useState(false);
+  const [indexMessage, setIndexMessage] = useState("");
+  const [copiedMsgId, setCopiedMsgId] = useState(null);
   const [useAi, setUseAi] = useState(false);
 
   const [documents, setDocuments] = useState([]);
@@ -249,6 +310,22 @@ export default function HomePage() {
   const [openSourcesByMsg, setOpenSourcesByMsg] = useState(() => new Set());
   const [expandedChunks, setExpandedChunks] = useState(() => new Set());
 
+  const fetchEmbedStats = useCallback(async () => {
+    try {
+      const resp = await fetch(`${API_BASE_URL}/embeddings/status`, {
+        cache: "no-store",
+      });
+      if (resp.ok) {
+        const data = await resp.json();
+        setEmbedStats(data);
+        setHybridEnabled(Boolean(data?.enabled));
+        if (data?.model) setEmbeddingModel(data.model);
+      }
+    } catch {
+      // Non-blocking status check
+    }
+  }, []);
+
   const fetchHealth = useCallback(async () => {
     try {
       const response = await fetch(`${API_BASE_URL}/health`, { cache: "no-store" });
@@ -270,18 +347,23 @@ export default function HomePage() {
           if (aiResp.ok) {
             const aiData = await aiResp.json();
             setAiStatus(aiData);
+            setHybridEnabled(Boolean(aiData?.hybrid_search));
             if (aiData?.model) setAiModel(aiData.model);
+            if (aiData?.embedding_model) setEmbeddingModel(aiData.embedding_model);
           }
         } catch {
           setAiStatus(null);
         }
+        await fetchEmbedStats();
       } else {
         setAiStatus(null);
+        setHybridEnabled(false);
+        setEmbedStats(null);
       }
     } catch {
       setBackendStatus("offline");
     }
-  }, []);
+  }, [fetchEmbedStats]);
 
   const fetchDocuments = useCallback(async () => {
     setLoadingDocs(true);
@@ -383,10 +465,19 @@ export default function HomePage() {
               : pageCount
                 ? ")"
                 : ""
+          }${
+            data?.chunks_embedded > 0
+              ? ` · ${data.chunks_embedded} vectorized`
+              : ""
           }.`
         );
+        if (data?.embedding_warning) {
+          setIndexMessage(data.embedding_warning);
+        } else {
+          setIndexMessage("");
+        }
         setBackendStatus("online");
-        await fetchDocuments();
+        await Promise.all([fetchDocuments(), fetchEmbedStats()]);
       } catch {
         setUploadError(
           `Unable to reach the backend at ${API_BASE_URL}. Make sure FastAPI is running.`
@@ -464,6 +555,7 @@ export default function HomePage() {
         )
       );
       setConfirmDeleteId(null);
+      await fetchEmbedStats();
     } catch {
       setDocsError(
         `Unable to reach the backend at ${API_BASE_URL}. Make sure FastAPI is running.`
@@ -471,6 +563,49 @@ export default function HomePage() {
       setBackendStatus("offline");
     } finally {
       setDeletingId(null);
+    }
+  };
+
+  const handleBackfillVectors = async () => {
+    if (indexingVectors) return;
+    setIndexingVectors(true);
+    setIndexMessage("");
+    setUploadError("");
+    try {
+      const resp = await fetch(`${API_BASE_URL}/embeddings/backfill`, {
+        method: "POST",
+      });
+      if (!resp.ok) {
+        const msg = await extractErrorMessage(
+          resp,
+          "Could not generate embeddings."
+        );
+        setUploadError(msg);
+        return;
+      }
+      const data = await resp.json();
+      setEmbedStats({ enabled: true, ...data });
+      setIndexMessage(
+        `Indexed ${data.indexed_now ?? 0} chunk(s) · ${data.embedded_chunks}/${data.total_chunks} ready.`
+      );
+    } catch {
+      setUploadError(
+        `Unable to reach the backend at ${API_BASE_URL}. Make sure FastAPI is running.`
+      );
+    } finally {
+      setIndexingVectors(false);
+    }
+  };
+
+  const handleCopyAnswer = async (msgId, text) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedMsgId(msgId);
+      setTimeout(() => {
+        setCopiedMsgId((prev) => (prev === msgId ? null : prev));
+      }, 1600);
+    } catch {
+      // Clipboard unavailable in insecure context
     }
   };
 
@@ -591,6 +726,7 @@ export default function HomePage() {
             updateAssistant((msg) => ({
               ...msg,
               mode: metaMode,
+              retrievalMode: event.retrieval_mode || metaMode,
               model: event.model || msg.model,
               answerSource: event.answer_source || (metaMode === "ai" ? "ollama" : "keyword"),
               usedFallbackContext: Boolean(event.used_fallback_context),
@@ -752,9 +888,11 @@ export default function HomePage() {
 
           <div className="topbar-badges">
             <span className="pill pill-mode">
-              Mode:{" "}
+              <SparkIcon />
               {searchMode === "ai"
-                ? `FTS + Ollama${aiModel ? ` · ${aiModel}` : ""}`
+                ? hybridEnabled
+                  ? `Hybrid RRF · ${embeddingModel || "nomic"} + ${aiModel || "Ollama"}`
+                  : `FTS + Ollama${aiModel ? ` · ${aiModel}` : ""}`
                 : "Keyword Only"}
             </span>
             <span className="pill">
@@ -781,9 +919,65 @@ export default function HomePage() {
         {/* Left Panel: PDF Management */}
         <aside className="panel sidebar-panel" aria-label="PDF management">
           <div className="panel-header">
-            <h2 className="panel-title">Documents</h2>
+            <h2 className="panel-title">Knowledge Base</h2>
             <span className="count-badge">{documents.length}</span>
           </div>
+
+          {hybridEnabled && embedStats && (
+            <div className="vector-status-card">
+              <div className="vector-status-info">
+                <span
+                  className={`vector-dot${
+                    embedStats.total_chunks > 0 && embedStats.missing_chunks === 0
+                      ? " ready"
+                      : embedStats.missing_chunks > 0
+                        ? " pending"
+                        : ""
+                  }`}
+                />
+                <span className="vector-status-text">
+                  {embedStats.total_chunks === 0
+                    ? `Vectors ready (${embedStats.model})`
+                    : embedStats.missing_chunks === 0
+                      ? `${embedStats.embedded_chunks}/${embedStats.total_chunks} chunks vectorized`
+                      : `${embedStats.missing_chunks} chunk${
+                          embedStats.missing_chunks === 1 ? "" : "s"
+                        } need indexing`}
+                </span>
+              </div>
+              {embedStats.missing_chunks > 0 && (
+                <button
+                  type="button"
+                  className="btn-index"
+                  onClick={handleBackfillVectors}
+                  disabled={indexingVectors}
+                >
+                  {indexingVectors ? (
+                    <>
+                      <span className="spinner spinner-sm" />
+                      Indexing
+                    </>
+                  ) : (
+                    "Index now"
+                  )}
+                </button>
+              )}
+            </div>
+          )}
+
+          {indexMessage && (
+            <div className="banner banner-success" role="status">
+              <span>{indexMessage}</span>
+              <button
+                type="button"
+                className="banner-dismiss"
+                aria-label="Dismiss message"
+                onClick={() => setIndexMessage("")}
+              >
+                ×
+              </button>
+            </div>
+          )}
 
           <div
             role="button"
@@ -1003,14 +1197,23 @@ export default function HomePage() {
                 </select>
               )}
               {searchMode === "ai" && (
-                <label className="ai-toggle">
-                  <input
-                    type="checkbox"
-                    checked={useAi}
-                    onChange={(event) => setUseAi(event.target.checked)}
-                  />
-                  <span>AI answer (Ollama)</span>
-                </label>
+                <div className="segmented-toggle" role="group" aria-label="Search mode">
+                  <button
+                    type="button"
+                    className={`seg-btn${useAi ? " is-active" : ""}`}
+                    onClick={() => setUseAi(true)}
+                  >
+                    <SparkIcon />
+                    <span>{hybridEnabled ? "Hybrid + AI" : "AI"}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className={`seg-btn${!useAi ? " is-active" : ""}`}
+                    onClick={() => setUseAi(false)}
+                  >
+                    Keyword
+                  </button>
+                </div>
               )}
               {messages.length > 0 && (
                 <button
@@ -1039,12 +1242,28 @@ export default function HomePage() {
                 <div className="state-icon">
                   <ChatIcon size={22} />
                 </div>
-                <h2 className="state-title">Chat with your uploaded PDFs</h2>
+                <h2 className="state-title">Ask your knowledge base</h2>
                 <p className="state-desc">
                   {searchMode === "ai" && useAi
-                    ? "Ask a question below. T-arvis retrieves the most relevant PDF chunks from PostgreSQL and asks local Ollama to answer directly with cited sources."
-                    : "Enter keywords or a question below to extract matching PDF passages with exact page numbers."}
+                    ? hybridEnabled
+                      ? "Combines exact PostgreSQL FTS keywords with nomic-embed-text semantic vectors (RRF) so both exact terms and synonyms find the right document fast."
+                      : "Retrieves the most relevant PDF & Word chunks from PostgreSQL and streams a cited answer from local Ollama."
+                    : "Enter keywords or phrases below to extract matching PDF & Word passages with exact page numbers."}
                 </p>
+                <div className="cap-tags">
+                  <span className="cap-tag">PDF · DOCX · DOC</span>
+                  {hybridEnabled && (
+                    <span className="cap-tag is-violet">
+                      FTS + Semantic RRF
+                    </span>
+                  )}
+                  <span className="cap-tag is-emerald">
+                    Instant Contact Match
+                  </span>
+                  {searchMode === "ai" && (
+                    <span className="cap-tag is-cyan">Live Streaming</span>
+                  )}
+                </div>
                 {documents.length > 0 && (
                   <div className="starter-chips">
                     {STARTER_PROMPTS.map((prompt) => (
@@ -1085,20 +1304,55 @@ export default function HomePage() {
                     >
                       <div className="assistant-meta">
                         <span className="assistant-label">
-                          {msg.answerSource === "direct"
-                            ? "T-arvis · Direct Match"
-                            : msg.mode === "ai" &&
-                                (msg.hasAiAnswer || msg.isStreaming)
-                              ? `T-arvis · Ollama${msg.model ? ` (${msg.model})` : ""}`
-                              : "T-arvis · Keyword Retrieval"}
+                          {msg.answerSource === "direct" ? (
+                            <>
+                              <SparkIcon /> T-arvis · Direct Match
+                            </>
+                          ) : msg.mode === "ai" &&
+                              (msg.hasAiAnswer || msg.isStreaming) ? (
+                            <>
+                              <SparkIcon /> T-arvis ·{" "}
+                              {msg.retrievalMode === "hybrid"
+                                ? "Hybrid RRF"
+                                : msg.retrievalMode === "semantic"
+                                  ? "Semantic"
+                                  : "Ollama"}
+                              {msg.model ? ` (${msg.model})` : ""}
+                            </>
+                          ) : (
+                            "T-arvis · Keyword Retrieval"
+                          )}
                         </span>
-                        {!msg.isStreaming && msg.totalSec !== null && (
-                          <span className="latency-pill">
-                            {msg.firstTokenSec !== null
-                              ? `First token ${msg.firstTokenSec}s · Total ${msg.totalSec}s`
-                              : `${msg.totalSec}s`}
-                          </span>
-                        )}
+                        <div className="meta-right">
+                          {!msg.isStreaming && msg.totalSec !== null && (
+                            <span className="latency-pill">
+                              {msg.firstTokenSec !== null
+                                ? `${msg.firstTokenSec}s first · ${msg.totalSec}s`
+                                : `${msg.totalSec}s`}
+                            </span>
+                          )}
+                          {!msg.isStreaming && msg.content && !msg.isError && (
+                            <button
+                              type="button"
+                              className="copy-btn"
+                              title="Copy answer"
+                              aria-label="Copy answer"
+                              onClick={() => handleCopyAnswer(msg.id, msg.content)}
+                            >
+                              {copiedMsgId === msg.id ? (
+                                <>
+                                  <CheckIcon />
+                                  <span>Copied</span>
+                                </>
+                              ) : (
+                                <>
+                                  <CopyIcon />
+                                  <span>Copy</span>
+                                </>
+                              )}
+                            </button>
+                          )}
+                        </div>
                       </div>
 
                       {msg.aiError && (
@@ -1204,12 +1458,35 @@ export default function HomePage() {
                                           Page {src.page_number}
                                         </span>
                                       </div>
-                                      {typeof src.score === "number" &&
-                                        src.score > 0 && (
-                                          <span className="score-badge">
-                                            Score {src.score.toFixed(3)}
+                                      <div className="meta-right">
+                                        {src.match_type &&
+                                          src.match_type !== "fallback" && (
+                                            <span
+                                              className={`match-badge is-${src.match_type}`}
+                                            >
+                                              {src.match_type === "hybrid"
+                                                ? "Hybrid"
+                                                : src.match_type === "semantic"
+                                                  ? "Semantic"
+                                                  : "Keyword"}
+                                            </span>
+                                          )}
+                                        {typeof src.semantic_score === "number" && (
+                                          <span
+                                            className="score-badge"
+                                            title="Cosine similarity (nomic-embed-text)"
+                                          >
+                                            {Math.round(src.semantic_score * 100)}%
+                                            sim
                                           </span>
                                         )}
+                                        {typeof src.score === "number" &&
+                                          src.score > 0 && (
+                                            <span className="score-badge">
+                                              FTS {src.score.toFixed(2)}
+                                            </span>
+                                          )}
+                                      </div>
                                     </header>
                                     <p className="source-passage">
                                       {renderHighlightedText(

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterator, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 import json
 from typing import Any, Literal, Optional
@@ -104,16 +105,65 @@ def ai_status() -> dict[str, Any]:
     if not config.is_ai_mode():
         return {
             "enabled": False,
+            "hybrid_search": False,
             "vector_search": False,
             "model": config.OLLAMA_MODEL,
+            "embedding_model": config.EMBEDDING_MODEL,
             "ollama": None,
         }
     return {
         "enabled": True,
+        "hybrid_search": config.is_hybrid_search_enabled(),
         "vector_search": config.ENABLE_VECTOR_SEARCH,
         "model": config.OLLAMA_MODEL,
+        "embedding_model": config.EMBEDDING_MODEL,
         "ollama": ai_service.check_ollama_status(),
     }
+
+
+@app.get("/embeddings/status")
+def embeddings_status() -> dict[str, Any]:
+    """Return indexing counts for Option A local BYTEA embeddings."""
+    if not config.is_hybrid_search_enabled():
+        return {
+            "enabled": False,
+            "model": config.EMBEDDING_MODEL,
+            "total_chunks": 0,
+            "embedded_chunks": 0,
+            "missing_chunks": 0,
+        }
+    stats = db.get_embedding_stats(config.EMBEDDING_MODEL)
+    return {"enabled": True, **stats}
+
+
+@app.post("/embeddings/backfill")
+def backfill_embeddings() -> dict[str, Any]:
+    """Generate missing nomic-embed-text vectors for already-uploaded documents."""
+    if not config.is_hybrid_search_enabled():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Hybrid search is not enabled. Set SEARCH_MODE=ai and ENABLE_HYBRID_SEARCH=true.",
+        )
+
+    model = config.EMBEDDING_MODEL
+    indexed_now = 0
+    try:
+        while True:
+            missing = db.get_unembedded_chunks(model, limit=config.EMBEDDING_BATCH_SIZE * 4)
+            if not missing:
+                break
+            texts = [str(row["content"]) for row in missing]
+            vectors = ai_service.generate_embeddings(texts, is_query=False)
+            pairs = [(int(row["id"]), vec) for row, vec in zip(missing, vectors)]
+            indexed_now += db.save_chunk_embeddings(pairs, model_name=model)
+    except ai_service.OllamaError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(exc),
+        ) from exc
+
+    stats = db.get_embedding_stats(model)
+    return {"indexed_now": indexed_now, **stats}
 
 
 @app.get("/documents")
@@ -168,11 +218,28 @@ async def upload_document(file: UploadFile = File(...)) -> dict[str, Any]:
     except PDFProcessingError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
 
-    # Embeddings are skipped unless ENABLE_VECTOR_SEARCH=true in AI mode.
-    # Simple FTS + Ollama mode (SEARCH_MODE=ai) needs zero embeddings or pgvector.
+    # Generate embeddings automatically for Option A hybrid search or opt-in pgvector.
+    # If Ollama is temporarily offline in Option A hybrid mode, upload still succeeds
+    # and the user can click "Index" later to backfill vectors.
     embeddings: Optional[list[list[float]]] = None
+    embedding_model: Optional[str] = None
+    embedding_warning: Optional[str] = None
     if config.is_vector_search_enabled():
-        embeddings = ai_service.generate_embeddings([str(chunk["content"]) for chunk in chunks])
+        embedding_model = config.EMBEDDING_MODEL
+        embeddings = ai_service.generate_embeddings(
+            [str(chunk["content"]) for chunk in chunks],
+            is_query=False,
+        )
+    elif config.is_hybrid_search_enabled():
+        embedding_model = config.EMBEDDING_MODEL
+        try:
+            embeddings = ai_service.generate_embeddings(
+                [str(chunk["content"]) for chunk in chunks],
+                is_query=False,
+            )
+        except ai_service.OllamaError as exc:
+            embeddings = None
+            embedding_warning = str(exc)
 
     try:
         document = db.save_document_with_chunks(
@@ -183,6 +250,7 @@ async def upload_document(file: UploadFile = File(...)) -> dict[str, Any]:
             page_count=page_count,
             chunks=chunks,
             embeddings=embeddings,
+            embedding_model=embedding_model,
         )
     except db.DuplicateDocumentError as exc:
         raise HTTPException(
@@ -190,11 +258,92 @@ async def upload_document(file: UploadFile = File(...)) -> dict[str, Any]:
             detail="This document has already been uploaded.",
         ) from exc
 
-    return {
+    payload: dict[str, Any] = {
         "mode": config.SEARCH_MODE,
         "document": document,
         "chunks_created": document["chunk_count"],
+        "chunks_embedded": document.get("embedded_count", 0),
     }
+    if embedding_warning:
+        payload["embedding_warning"] = embedding_warning
+    return payload
+
+
+def _run_hybrid_retrieval(
+    cleaned_query: str,
+    top_k: int,
+    scoped_doc_id: Optional[int],
+) -> tuple[list[dict[str, Any]], str]:
+    """Run PostgreSQL FTS and Ollama embedding similarity in parallel, fused via RRF."""
+    cand_limit = max(top_k * 2, 10)
+    model = config.EMBEDDING_MODEL
+    embed_stats = db.get_embedding_stats(model)
+
+    if embed_stats["embedded_chunks"] == 0:
+        kw_only = db.search_chunks_keyword(
+            query=cleaned_query,
+            limit=top_k,
+            document_id=scoped_doc_id,
+            filter_weak_matches=True,
+        )
+        for item in kw_only:
+            item.setdefault("match_type", "keyword")
+            item.setdefault("semantic_score", None)
+        return kw_only, "keyword"
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        kw_future = pool.submit(
+            db.search_chunks_keyword,
+            cleaned_query,
+            cand_limit,
+            scoped_doc_id,
+            filter_weak_matches=False,
+        )
+        emb_future = pool.submit(ai_service.embed_query_cached, cleaned_query)
+        kw_results = kw_future.result()
+        try:
+            q_vector = emb_future.result()
+        except ai_service.OllamaError:
+            q_vector = None
+
+    if q_vector is None:
+        filtered_kw = db.search_chunks_keyword(
+            query=cleaned_query,
+            limit=top_k,
+            document_id=scoped_doc_id,
+            filter_weak_matches=True,
+        )
+        for item in filtered_kw:
+            item.setdefault("match_type", "keyword")
+            item.setdefault("semantic_score", None)
+        return filtered_kw, "keyword"
+
+    sem_results = db.search_chunks_semantic(
+        query_vector=q_vector,
+        model_name=model,
+        limit=cand_limit,
+        document_id=scoped_doc_id,
+        min_score=config.HYBRID_MIN_SEMANTIC_SCORE,
+    )
+
+    if not kw_results and not sem_results:
+        return [], "keyword"
+
+    fused = db.fuse_hybrid_results(
+        keyword_results=kw_results,
+        semantic_results=sem_results,
+        limit=top_k,
+        rrf_k=config.HYBRID_RRF_K,
+        filter_weak_matches=True,
+    )
+    types = {item.get("match_type") for item in fused}
+    if "hybrid" in types or ("keyword" in types and "semantic" in types):
+        strategy = "hybrid"
+    elif "semantic" in types:
+        strategy = "semantic"
+    else:
+        strategy = "keyword"
+    return fused, strategy
 
 
 def _retrieve_passages(
@@ -203,7 +352,7 @@ def _retrieve_passages(
     requested_document_id: Optional[int],
     *,
     use_ai: bool,
-) -> tuple[list[dict[str, Any]], bool, Optional[int]]:
+) -> tuple[list[dict[str, Any]], bool, Optional[int], str]:
     """Retrieve accurately scoped knowledge-base passages across PDF and Word docs."""
     scoped_doc_id = requested_document_id
     auto_scoped = False
@@ -216,22 +365,26 @@ def _retrieve_passages(
             scoped_doc_id = inferred_id
             auto_scoped = True
 
-    results = db.search_chunks_keyword(
-        query=cleaned_query,
-        limit=top_k,
-        document_id=scoped_doc_id,
-        filter_weak_matches=use_ai,
-    )
+    def _run_search(doc_id: Optional[int]) -> tuple[list[dict[str, Any]], str]:
+        if use_ai and config.is_hybrid_search_enabled():
+            return _run_hybrid_retrieval(cleaned_query, top_k, doc_id)
+        kw_hits = db.search_chunks_keyword(
+            query=cleaned_query,
+            limit=top_k,
+            document_id=doc_id,
+            filter_weak_matches=use_ai,
+        )
+        for item in kw_hits:
+            item.setdefault("match_type", "keyword")
+            item.setdefault("semantic_score", None)
+        return kw_hits, "keyword"
+
+    results, retrieval_mode = _run_search(scoped_doc_id)
 
     # Fall back to all documents only if auto-scoping returned zero hits.
     if not results and auto_scoped:
         scoped_doc_id = None
-        results = db.search_chunks_keyword(
-            query=cleaned_query,
-            limit=top_k,
-            document_id=None,
-            filter_weak_matches=use_ai,
-        )
+        results, retrieval_mode = _run_search(None)
 
     used_fallback_context = False
     if use_ai and not results:
@@ -240,9 +393,14 @@ def _retrieve_passages(
             limit=config.AI_MAX_CONTEXT_PASSAGES,
             document_id=scoped_doc_id,
         )
+        for item in results:
+            item.setdefault("match_type", "fallback")
+            item.setdefault("semantic_score", None)
         used_fallback_context = bool(results)
+        if used_fallback_context:
+            retrieval_mode = "fallback"
 
-    return results, used_fallback_context, scoped_doc_id
+    return results, used_fallback_context, scoped_doc_id, retrieval_mode
 
 
 @app.post("/search")
@@ -257,7 +415,7 @@ def search(payload: SearchRequest) -> dict[str, Any]:
 
     top_k = payload.limit if payload.limit is not None else config.SEARCH_TOP_K
     use_ai = payload.use_ai if payload.use_ai is not None else config.is_ai_mode()
-    results, used_fallback_context, _scoped_doc_id = _retrieve_passages(
+    results, used_fallback_context, _scoped_doc_id, retrieval_mode = _retrieve_passages(
         cleaned_query=cleaned_query,
         top_k=top_k,
         requested_document_id=payload.document_id,
@@ -270,15 +428,18 @@ def search(payload: SearchRequest) -> dict[str, Any]:
             if payload.history
             else None
         )
-        return ai_service.answer_with_ollama(
+        response = ai_service.answer_with_ollama(
             query=cleaned_query,
             passages=results,
             used_fallback_context=used_fallback_context,
             history=history_dicts,
         )
+        response["retrieval_mode"] = retrieval_mode
+        return response
 
     return {
         "mode": "keyword",
+        "retrieval_mode": retrieval_mode,
         "query": cleaned_query,
         "results": results,
     }
@@ -300,7 +461,7 @@ def chat_stream(payload: SearchRequest) -> StreamingResponse:
 
     top_k = payload.limit if payload.limit is not None else config.SEARCH_TOP_K
     use_ai = payload.use_ai if payload.use_ai is not None else config.is_ai_mode()
-    results, used_fallback_context, _scoped_doc_id = _retrieve_passages(
+    results, used_fallback_context, _scoped_doc_id, retrieval_mode = _retrieve_passages(
         cleaned_query=cleaned_query,
         top_k=top_k,
         requested_document_id=payload.document_id,
@@ -325,6 +486,7 @@ def chat_stream(payload: SearchRequest) -> StreamingResponse:
             {
                 "type": "meta",
                 "mode": "ai" if use_ai else "keyword",
+                "retrieval_mode": retrieval_mode,
                 "query": cleaned_query,
                 "model": config.OLLAMA_MODEL if use_ai else None,
                 "answer_source": answer_source,
