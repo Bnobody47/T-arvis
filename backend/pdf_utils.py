@@ -200,6 +200,8 @@ def normalize_page_text(raw_text: str) -> str:
         for line in current_lines[1:]:
             if (
                 _BULLET_LINE_RE.match(line)
+                or "|" in prev_line
+                or "|" in line
                 or _is_standalone_heading(prev_line)
                 or _is_standalone_heading(line)
             ):

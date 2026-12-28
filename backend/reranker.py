@@ -136,13 +136,36 @@ def _score_candidate(
     if "date_deadline" in intents and _TIME_VALUE_RE.search(content):
         sig_num += 0.55
 
-    # 6. Intent-specific linguistic cues
+    # 6. Intent-specific linguistic cues (domain-general)
     sig_intent = 0.0
-    if ("consequence" in intents or "condition" in intents or "exception" in intents):
+    q_raw = str(analysis.get("original_query") or "")
+    q_has_neg = has_negation(q_raw)
+    if "consequence" in intents or "condition" in intents or "exception" in intents:
         if has_conditional(content) and has_negation(content):
-            sig_intent += 0.85
+            sig_intent += 1.05
         elif has_conditional(content) or has_negation(content):
             sig_intent += 0.45
+        # When user asks what happens on non-performance / non-payment, boost explicit remedy/right clauses.
+        if q_has_neg and re.search(
+            r"(?:ካልፈጸመ|ካልከፈለ|የማይፈጽሙ|የማይከፍል|fails?\s+to|failure\s+to|non-?payment)",
+            content,
+            re.IGNORECASE,
+        ):
+            sig_intent += 1.1
+        if q_has_neg and re.search(
+            r"(?:መብት|ማፍረስ|ማቋረጥ|አቁሞ|ማስወጣት|terminate|rescind|stop|suspend|right\s+to)",
+            content,
+            re.IGNORECASE,
+        ):
+            sig_intent += 0.85
+    # Distinguish termination/cancellation questions from extension/renewal notices.
+    asks_terminate = bool(re.search(r"(?:ሊቋረጥ|ማቋረጥ|ማፍረስ|ሊፈርስ|መሰረዝ|\bterminat|\bcancel|\brescind)", q_raw, re.IGNORECASE))
+    asks_extend = bool(re.search(r"(?:ማራዘም|እድሳት|ማደስ|\bextend|\brenew)", q_raw, re.IGNORECASE))
+    if asks_terminate and not asks_extend:
+        if re.search(r"(?:ማፍረስ|ማቋረጥ|ተቋርጦ|ይቋረጣል|ላልተወሰነ|\bterminat|\bindefinite|\brescind)", content, re.IGNORECASE):
+            sig_intent += 1.1
+        elif re.search(r"(?:ማራዘም|እድሳት|\bextend|\brenew)", content, re.IGNORECASE):
+            sig_intent -= 0.75
     if "responsibility" in intents and has_obligation(content):
         sig_intent += 0.55
     if "yes_no" in intents and (has_conditional(content) or has_obligation(content)):

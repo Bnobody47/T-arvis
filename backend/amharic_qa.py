@@ -211,6 +211,9 @@ def validate_structured_response(
             return {"valid": True, "reason": None, "status": "insufficient_evidence", "answer": "", "sources": []}
         if answer and _REASONING_OR_PROMPT_RE.search(answer):
             return {"valid": False, "reason": "reasoning_or_prompt_leak", "status": raw_status, "answer": "", "sources": []}
+        # Never return an echoed user question as an insufficient_evidence reply.
+        if answer and _looks_like_question_echo(answer, [query, *(history_questions or [])]):
+            return {"valid": True, "reason": None, "status": "insufficient_evidence", "answer": "", "sources": []}
         return {"valid": True, "reason": None, "status": "insufficient_evidence", "answer": answer, "sources": clean_sources}
 
     if raw_status == "blank_field":
@@ -281,6 +284,14 @@ def validate_structured_response(
     _ = has_conditional(evidence)
     _ = has_negation(evidence)
 
+    # Reject bare article/section headings returned instead of an actual answer.
+    if (
+        len(answer.split()) <= 9
+        and re.match(r"^(?:አንቀ[ጽፅ]|article|section|chapter)\s*\d+\b", answer, re.IGNORECASE)
+        and not re.search(r"[.!?።፧]|ነው|ይሆናል|አለበት|አለው|is\b|are\b|must\b|shall\b", answer, re.IGNORECASE)
+    ):
+        return {"valid": False, "reason": "bare_heading_answer", "status": raw_status, "answer": "", "sources": []}
+
     # Reject dangling incomplete trailing punctuation/conjunctions.
     if re.search(r"(?:,\s*|:\s*|፤\s*|ወይም\s*|እና\s*|\band\s*|\bor\s*)$", answer, re.IGNORECASE):
         return {"valid": False, "reason": "incomplete_sentence", "status": raw_status, "answer": "", "sources": []}
@@ -329,6 +340,7 @@ def corrective_instruction(reason: str, response_language: str = "am") -> str:
             "missing_sources": "በ sources ውስጥ መልሱን የሚደግፉትን የምንጭ መለያዎች (ለምሳሌ S1) አስገባ።",
             "invalid_source_id": "ከቀረቡት የምንጭ መለያዎች ብቻ ተጠቀም።",
             "incomplete_sentence": "ሙሉና አጭር ዓረፍተ ነገር ብቻ ጻፍ።",
+            "bare_heading_answer": "የአንቀጹን ርዕስ ብቻ አትመልስ፤ በውስጡ ያለውን ይዘት በአጭሩ ግለጽ።",
         }
         return hints.get(reason, "ከቀረቡት የሰነድ ክፍሎች ብቻ በመመስረት አጭርና ትክክለኛ የአማርኛ መልስ ስጥ።")
     hints_en = {
@@ -339,6 +351,7 @@ def corrective_instruction(reason: str, response_language: str = "am") -> str:
         "missing_sources": "Include supporting source IDs (e.g. S1) inside sources.",
         "invalid_source_id": "Use only the source IDs supplied in the prompt.",
         "incomplete_sentence": "Write one complete, concise factual answer.",
+        "bare_heading_answer": "Do not return only the article heading; state the actual rule or fact concisely.",
     }
     return hints_en.get(reason, "Provide a concise, accurate English answer supported strictly by the excerpts.")
 

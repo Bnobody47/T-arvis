@@ -1,0 +1,956 @@
+{
+  "mode": "full",
+  "corpus": "machinery",
+  "database_doc": "Machinery_Rental_Agreement_Clean.pdf",
+  "model": "qwen3:4b",
+  "embedding_model": "bge-m3",
+  "ollama_ready": true,
+  "summary": {
+    "total_questions": 10,
+    "retrieval_evaluated": 9,
+    "recall_at_1": 0.7778,
+    "recall_at_5": 1.0,
+    "mrr": 0.8426,
+    "dependency_accuracy": 1.0,
+    "ollama_answered_count": 10,
+    "answer_correctness": 0.6,
+    "citation_accuracy": 1.0,
+    "language_accuracy": 1.0,
+    "question_repetition_rate": 0.2,
+    "exposed_reasoning_count": 0,
+    "unsupported_claim_rate": 0.0,
+    "missing_info_accuracy": 1.0,
+    "conversation_contamination_rate": 0.0,
+    "avg_response_latency_s": 59.93
+  },
+  "results": [
+    {
+      "id": "am_01_repair_party",
+      "corpus": "machinery",
+      "original_question": "የተከራየው መሣሪያ በሥራ ላይ እያለ ቢበላሽ የጥገና ኃላፊነቱ የማን ነው?",
+      "detected_language": "am",
+      "response_language": "am",
+      "dependency": "independent",
+      "used_history": false,
+      "retrieval_query": "የተከራየው መሣሪያ በሥራ ላይ እያለ ቢበላሽ የጥገና ኃላፊነቱ የማን ነው?",
+      "expanded_terms": [
+        "ጥገና",
+        "ብልሽት",
+        "ተበላሸ",
+        "ሜካኒካል",
+        "ማሰራት",
+        "ማስጠገን",
+        "repair",
+        "maintenance"
+      ],
+      "selected_document": "Machinery_Rental_Agreement_Clean.pdf",
+      "retrieval_mode": "hybrid",
+      "retrieval_warning": null,
+      "retrieved_chunk_ids": [
+        311,
+        313,
+        314,
+        332,
+        312
+      ],
+      "retrieved_page_numbers": [
+        1,
+        2,
+        2,
+        3,
+        1
+      ],
+      "retrieved_clause_numbers": [
+        "3.5",
+        "3.7",
+        "3.8",
+        "6.2",
+        "3.6"
+      ],
+      "retrieval_scores": [
+        0.704,
+        0.7,
+        0.5845,
+        0.5743,
+        0.5699
+      ],
+      "reranking_scores": [
+        4.4945,
+        3.972,
+        3.9505,
+        3.6642,
+        3.6472
+      ],
+      "hit_rank": 1,
+      "retrieval_latency_s": 1.017,
+      "expect_status": "answered",
+      "dependency_ok": true,
+      "final_evidence_sent": [
+        {
+          "source_id": "S1",
+          "chunk_id": 311,
+          "page": 1,
+          "clause": "3.5"
+        },
+        {
+          "source_id": "S2",
+          "chunk_id": 313,
+          "page": 2,
+          "clause": "3.7"
+        },
+        {
+          "source_id": "S3",
+          "chunk_id": 314,
+          "page": 2,
+          "clause": "3.8"
+        }
+      ],
+      "model_name": "qwen3:4b",
+      "final_answer": "የተከራየው መሳሪያ በሥራ ላይ እያለ ቢበላሽ የጥገና ኃላፊነት የአከራይ ነው፡፡ [S1]",
+      "answer_source": "ollama",
+      "status": "answered",
+      "validation_result": "passed",
+      "attempts": 2,
+      "answer_correct": true,
+      "language_ok": true,
+      "citation_ok": true,
+      "question_echoed": false,
+      "exposed_reasoning": false,
+      "forbidden_hit": false,
+      "conversation_contamination": false,
+      "response_time_s": 115.02
+    },
+    {
+      "id": "am_02_late_payment",
+      "corpus": "machinery",
+      "original_question": "ተከራዩ የኪራይ ክፍያውን በወቅቱ ካልፈጸመ ምን ይሆናል?",
+      "detected_language": "am",
+      "response_language": "am",
+      "dependency": "independent",
+      "used_history": false,
+      "retrieval_query": "ተከራዩ የኪራይ ክፍያውን በወቅቱ ካልፈጸመ ምን ይሆናል?",
+      "expanded_terms": [
+        "ክፍያ",
+        "ካልከፈለ",
+        "የማይፈጽሙ",
+        "ቅድመ",
+        "መክፈል",
+        "payment",
+        "overdue",
+        "default"
+      ],
+      "selected_document": "Machinery_Rental_Agreement_Clean.pdf",
+      "retrieval_mode": "hybrid",
+      "retrieval_warning": null,
+      "retrieved_chunk_ids": [
+        328,
+        329,
+        332,
+        315,
+        312
+      ],
+      "retrieved_page_numbers": [
+        2,
+        2,
+        3,
+        2,
+        1
+      ],
+      "retrieved_clause_numbers": [
+        "5.3",
+        "5.4",
+        "6.2",
+        "3.9",
+        "3.6"
+      ],
+      "retrieval_scores": [
+        0.6083,
+        0.5727,
+        0.6172,
+        0.6455,
+        0.6167
+      ],
+      "reranking_scores": [
+        4.1571,
+        4.0039,
+        3.9682,
+        3.9286,
+        3.8301
+      ],
+      "hit_rank": 3,
+      "retrieval_latency_s": 0.966,
+      "expect_status": "answered",
+      "dependency_ok": true,
+      "final_evidence_sent": [
+        {
+          "source_id": "S1",
+          "chunk_id": 328,
+          "page": 2,
+          "clause": "5.3"
+        },
+        {
+          "source_id": "S2",
+          "chunk_id": 329,
+          "page": 2,
+          "clause": "5.4"
+        },
+        {
+          "source_id": "S3",
+          "chunk_id": 332,
+          "page": 3,
+          "clause": "6.2"
+        }
+      ],
+      "model_name": "qwen3:4b",
+      "final_answer": "በመሳሪያው ብልሽትና በመሳሪያው ኦፕሬተር ላይ ባለመኖሩ ምክንያት ሲቆም ለቆመበት ጊዜ ኪራይ አይታሰብም [S1]",
+      "answer_source": "ollama",
+      "status": "answered",
+      "validation_result": "passed",
+      "attempts": 2,
+      "answer_correct": false,
+      "language_ok": true,
+      "citation_ok": true,
+      "question_echoed": false,
+      "exposed_reasoning": false,
+      "forbidden_hit": false,
+      "conversation_contamination": false,
+      "response_time_s": 89.53
+    },
+    {
+      "id": "am_03_blank_hourly_price",
+      "corpus": "machinery",
+      "original_question": "የመሣሪያው የአንድ ሰዓት ኪራይ ዋጋ ስንት ብር ነው?",
+      "detected_language": "am",
+      "response_language": "am",
+      "dependency": "independent",
+      "used_history": false,
+      "retrieval_query": "የመሣሪያው የአንድ ሰዓት ኪራይ ዋጋ ስንት ብር ነው?",
+      "expanded_terms": [
+        "ተመን",
+        "መጠን",
+        "price",
+        "rate",
+        "cost",
+        "amount"
+      ],
+      "selected_document": "Machinery_Rental_Agreement_Clean.pdf",
+      "retrieval_mode": "hybrid",
+      "retrieval_warning": null,
+      "retrieved_chunk_ids": [
+        304,
+        305,
+        326,
+        329,
+        323
+      ],
+      "retrieved_page_numbers": [
+        1,
+        1,
+        2,
+        2,
+        2
+      ],
+      "retrieved_clause_numbers": [
+        null,
+        "2.1",
+        "5.1",
+        "5.4",
+        "4.5"
+      ],
+      "retrieval_scores": [
+        0.5498,
+        0.5825,
+        0.542,
+        0.5514,
+        0.5507
+      ],
+      "reranking_scores": [
+        4.1147,
+        2.986,
+        2.7922,
+        2.7403,
+        2.7393
+      ],
+      "hit_rank": 1,
+      "retrieval_latency_s": 0.942,
+      "expect_status": "blank_field",
+      "dependency_ok": true,
+      "final_evidence_sent": [
+        {
+          "source_id": "S1",
+          "chunk_id": 304,
+          "page": 1,
+          "clause": null
+        },
+        {
+          "source_id": "S2",
+          "chunk_id": 305,
+          "page": 1,
+          "clause": "2.1"
+        },
+        {
+          "source_id": "S3",
+          "chunk_id": 326,
+          "page": 2,
+          "clause": "5.1"
+        }
+      ],
+      "model_name": "qwen3:4b",
+      "final_answer": "የመሳሪያው የአንድ ሰዓት ኪራይ ዋጋ ስንት ብር ነው?",
+      "answer_source": "ollama",
+      "status": "insufficient_evidence",
+      "validation_result": "passed",
+      "attempts": 1,
+      "answer_correct": false,
+      "language_ok": true,
+      "citation_ok": true,
+      "question_echoed": true,
+      "exposed_reasoning": false,
+      "forbidden_hit": false,
+      "conversation_contamination": false,
+      "response_time_s": 36.26
+    },
+    {
+      "id": "am_04_clause_35",
+      "corpus": "machinery",
+      "original_question": "በአንቀጽ 3.5 ላይ ምን ተገልጿል?",
+      "detected_language": "am",
+      "response_language": "am",
+      "dependency": "independent",
+      "used_history": false,
+      "retrieval_query": "በአንቀጽ 3.5 ላይ ምን ተገልጿል?",
+      "expanded_terms": [],
+      "selected_document": "Machinery_Rental_Agreement_Clean.pdf",
+      "retrieval_mode": "hybrid",
+      "retrieval_warning": null,
+      "retrieved_chunk_ids": [
+        311,
+        308,
+        313,
+        316,
+        317
+      ],
+      "retrieved_page_numbers": [
+        1,
+        1,
+        2,
+        2,
+        2
+      ],
+      "retrieved_clause_numbers": [
+        "3.5",
+        "3.2",
+        "3.7",
+        "3.10",
+        "3.11"
+      ],
+      "retrieval_scores": [
+        0.4424,
+        0.4614,
+        0.4294,
+        0.4263,
+        0.4137
+      ],
+      "reranking_scores": [
+        5.7027,
+        2.0027,
+        1.8865,
+        1.881,
+        1.8418
+      ],
+      "hit_rank": 1,
+      "retrieval_latency_s": 1.268,
+      "expect_status": "answered",
+      "dependency_ok": true,
+      "final_evidence_sent": [
+        {
+          "source_id": "S1",
+          "chunk_id": 311,
+          "page": 1,
+          "clause": "3.5"
+        },
+        {
+          "source_id": "S2",
+          "chunk_id": 308,
+          "page": 1,
+          "clause": "3.2"
+        },
+        {
+          "source_id": "S3",
+          "chunk_id": 313,
+          "page": 2,
+          "clause": "3.7"
+        }
+      ],
+      "model_name": "qwen3:4b",
+      "final_answer": "አከራይ ያከራየው መሳሪያ 24 ስዓት ባለሞላ ጊዜ ተጠግኖ የማይመለስ ከሆነ በምትኩ ሌላ መሳሪያ ከላቀረበ ውሉ ተቋርጦ መሳሪያው በመጀመሪያ ወደ ሳይቱ የተጓጓዘበት ወጪ ከሂሳብ ላይ የሚቀነስ ሲሆን የተበላሸውንም ማሽነሪ አከራይ በራሱ ወጪ ይመልሳል [S1]",
+      "answer_source": "ollama",
+      "status": "answered",
+      "validation_result": "passed",
+      "attempts": 1,
+      "answer_correct": true,
+      "language_ok": true,
+      "citation_ok": true,
+      "question_echoed": false,
+      "exposed_reasoning": false,
+      "forbidden_hit": false,
+      "conversation_contamination": false,
+      "response_time_s": 79.74
+    },
+    {
+      "id": "am_05_early_termination",
+      "corpus": "machinery",
+      "original_question": "የኪራይ ውሉ ከተስማሙበት ጊዜ በፊት ሊቋረጥ ይችላል?",
+      "detected_language": "am",
+      "response_language": "am",
+      "dependency": "independent",
+      "used_history": false,
+      "retrieval_query": "የኪራይ ውሉ ከተስማሙበት ጊዜ በፊት ሊቋረጥ ይችላል?",
+      "expanded_terms": [
+        "ማቋረጥ",
+        "ተቋርጦ",
+        "ይቋረጣል",
+        "ማፍረስ",
+        "መብት",
+        "terminate",
+        "termination",
+        "cancel"
+      ],
+      "selected_document": "Machinery_Rental_Agreement_Clean.pdf",
+      "retrieval_mode": "hybrid",
+      "retrieval_warning": null,
+      "retrieved_chunk_ids": [
+        339,
+        337,
+        340,
+        336,
+        328
+      ],
+      "retrieved_page_numbers": [
+        3,
+        3,
+        3,
+        3,
+        2
+      ],
+      "retrieved_clause_numbers": [
+        "8.4",
+        "8.2",
+        "8.5",
+        "8.1",
+        "5.3"
+      ],
+      "retrieval_scores": [
+        0.6623,
+        0.5877,
+        0.5816,
+        0.6004,
+        0.6235
+      ],
+      "reranking_scores": [
+        3.62,
+        3.4942,
+        3.4856,
+        3.2619,
+        3.1943
+      ],
+      "hit_rank": 4,
+      "retrieval_latency_s": 0.895,
+      "expect_status": "answered",
+      "dependency_ok": true,
+      "final_evidence_sent": [
+        {
+          "source_id": "S1",
+          "chunk_id": 339,
+          "page": 3,
+          "clause": "8.4"
+        },
+        {
+          "source_id": "S2",
+          "chunk_id": 337,
+          "page": 3,
+          "clause": "8.2"
+        },
+        {
+          "source_id": "S3",
+          "chunk_id": 340,
+          "page": 3,
+          "clause": "8.5"
+        }
+      ],
+      "model_name": "qwen3:4b",
+      "final_answer": "አንቀጽ 8 ውሉ ፀንቶ የሚቆይበት ጊዜ [S1]",
+      "answer_source": "ollama",
+      "status": "answered",
+      "validation_result": "passed",
+      "attempts": 1,
+      "answer_correct": false,
+      "language_ok": true,
+      "citation_ok": true,
+      "question_echoed": false,
+      "exposed_reasoning": false,
+      "forbidden_hit": false,
+      "conversation_contamination": false,
+      "response_time_s": 37.24
+    },
+    {
+      "id": "am_06_purpose",
+      "corpus": "machinery",
+      "original_question": "የውሉ ዋና ዓላማ ምንድን ነው?",
+      "detected_language": "am",
+      "response_language": "am",
+      "dependency": "independent",
+      "used_history": false,
+      "retrieval_query": "የውሉ ዋና ዓላማ ምንድን ነው?",
+      "expanded_terms": [
+        "purpose",
+        "objective",
+        "scope"
+      ],
+      "selected_document": "Machinery_Rental_Agreement_Clean.pdf",
+      "retrieval_mode": "hybrid",
+      "retrieval_warning": null,
+      "retrieved_chunk_ids": [
+        303,
+        335,
+        337,
+        339
+      ],
+      "retrieved_page_numbers": [
+        1,
+        3,
+        3,
+        3
+      ],
+      "retrieved_clause_numbers": [
+        null,
+        "7.1",
+        "8.2",
+        "8.4"
+      ],
+      "retrieval_scores": [
+        0.5467,
+        0.3741,
+        0.3714,
+        0.0657
+      ],
+      "reranking_scores": [
+        4.032,
+        1.818,
+        1.8067,
+        0.7559
+      ],
+      "hit_rank": 1,
+      "retrieval_latency_s": 1.05,
+      "expect_status": "answered",
+      "dependency_ok": true,
+      "final_evidence_sent": [
+        {
+          "source_id": "S1",
+          "chunk_id": 303,
+          "page": 1,
+          "clause": null
+        },
+        {
+          "source_id": "S2",
+          "chunk_id": 335,
+          "page": 3,
+          "clause": "7.1"
+        },
+        {
+          "source_id": "S3",
+          "chunk_id": 337,
+          "page": 3,
+          "clause": "8.2"
+        }
+      ],
+      "model_name": "qwen3:4b",
+      "final_answer": "የውሉ ዋና ዓላማ በአንቀፅ 1 ውስጥ የተጠቀሰው መሳሪያ ለመከራየትና አከራይም ይህንኑ ለማከራየት ነው፡፡ [S1]",
+      "answer_source": "ollama",
+      "status": "answered",
+      "validation_result": "passed",
+      "attempts": 1,
+      "answer_correct": true,
+      "language_ok": true,
+      "citation_ok": true,
+      "question_echoed": false,
+      "exposed_reasoning": false,
+      "forbidden_hit": false,
+      "conversation_contamination": false,
+      "response_time_s": 46.83
+    },
+    {
+      "id": "am_07_absent_maternity_leave",
+      "corpus": "machinery",
+      "original_question": "የወሊድ ፈቃድ ስንት ቀን ነው?",
+      "detected_language": "am",
+      "response_language": "am",
+      "dependency": "independent",
+      "used_history": false,
+      "retrieval_query": "የወሊድ ፈቃድ ስንት ቀን ነው?",
+      "expanded_terms": [
+        "ማስጠንቀቂያ",
+        "ገደብ",
+        "ሰአት",
+        "notice",
+        "deadline",
+        "leave",
+        "vacation"
+      ],
+      "selected_document": "Machinery_Rental_Agreement_Clean.pdf",
+      "retrieval_mode": "hybrid",
+      "retrieval_warning": null,
+      "retrieved_chunk_ids": [
+        310,
+        320,
+        322,
+        305,
+        312
+      ],
+      "retrieved_page_numbers": [
+        1,
+        2,
+        2,
+        1,
+        1
+      ],
+      "retrieved_clause_numbers": [
+        "3.4",
+        "4.2",
+        "4.4",
+        "2.1",
+        "3.6"
+      ],
+      "retrieval_scores": [
+        0.4534,
+        0.4297,
+        0.4193,
+        0.4476,
+        0.4442
+      ],
+      "reranking_scores": [
+        3.154,
+        2.4516,
+        2.4156,
+        2.0685,
+        1.9873
+      ],
+      "hit_rank": null,
+      "retrieval_latency_s": 0.978,
+      "expect_status": "insufficient_evidence",
+      "dependency_ok": true,
+      "final_evidence_sent": [
+        {
+          "source_id": "S1",
+          "chunk_id": 310,
+          "page": 1,
+          "clause": "3.4"
+        },
+        {
+          "source_id": "S2",
+          "chunk_id": 320,
+          "page": 2,
+          "clause": "4.2"
+        },
+        {
+          "source_id": "S3",
+          "chunk_id": 322,
+          "page": 2,
+          "clause": "4.4"
+        }
+      ],
+      "model_name": "qwen3:4b",
+      "final_answer": "የወሊድ ፈቃድ ስንት ቀን ነው?",
+      "answer_source": "ollama",
+      "status": "insufficient_evidence",
+      "validation_result": "passed",
+      "attempts": 1,
+      "answer_correct": true,
+      "language_ok": true,
+      "citation_ok": true,
+      "question_echoed": true,
+      "exposed_reasoning": false,
+      "forbidden_hit": false,
+      "conversation_contamination": false,
+      "response_time_s": 38.12
+    },
+    {
+      "id": "en_01_repair_party",
+      "corpus": "machinery",
+      "original_question": "If the rented machine breaks down during work, who is responsible for repairing it?",
+      "detected_language": "en",
+      "response_language": "en",
+      "dependency": "independent",
+      "used_history": false,
+      "retrieval_query": "If the rented machine breaks down during work, who is responsible for repairing it?",
+      "expanded_terms": [
+        "ጥገና",
+        "ብልሽት",
+        "ተበላሸ",
+        "ሜካኒካል",
+        "ማሰራት",
+        "ማስጠገን",
+        "repair",
+        "maintenance"
+      ],
+      "selected_document": "Machinery_Rental_Agreement_Clean.pdf",
+      "retrieval_mode": "hybrid",
+      "retrieval_warning": null,
+      "retrieved_chunk_ids": [
+        313,
+        311,
+        319,
+        317,
+        324
+      ],
+      "retrieved_page_numbers": [
+        2,
+        1,
+        2,
+        2,
+        2
+      ],
+      "retrieved_clause_numbers": [
+        "3.7",
+        "3.5",
+        "4.1",
+        "3.11",
+        "4.6"
+      ],
+      "retrieval_scores": [
+        0.6544,
+        0.6585,
+        0.5902,
+        0.5833,
+        0.6138
+      ],
+      "reranking_scores": [
+        2.9224,
+        2.8594,
+        2.6754,
+        2.6554,
+        2.6079
+      ],
+      "hit_rank": 1,
+      "retrieval_latency_s": 1.116,
+      "expect_status": "answered",
+      "dependency_ok": true,
+      "final_evidence_sent": [
+        {
+          "source_id": "S1",
+          "chunk_id": 313,
+          "page": 2,
+          "clause": "3.7"
+        },
+        {
+          "source_id": "S2",
+          "chunk_id": 311,
+          "page": 1,
+          "clause": "3.5"
+        },
+        {
+          "source_id": "S3",
+          "chunk_id": 319,
+          "page": 2,
+          "clause": "4.1"
+        }
+      ],
+      "model_name": "qwen3:4b",
+      "final_answer": "Relevant passages were found, but the model could not produce a verified answer. Please inspect the supporting sources below.",
+      "answer_source": "ollama",
+      "status": "model_validation_failed",
+      "validation_result": "role_reversal",
+      "attempts": 2,
+      "answer_correct": false,
+      "language_ok": true,
+      "citation_ok": true,
+      "question_echoed": false,
+      "exposed_reasoning": false,
+      "forbidden_hit": false,
+      "conversation_contamination": false,
+      "response_time_s": 50.55
+    },
+    {
+      "id": "en_03_blank_hourly_price",
+      "corpus": "machinery",
+      "original_question": "What is the hourly rental price in Birr?",
+      "detected_language": "en",
+      "response_language": "en",
+      "dependency": "independent",
+      "used_history": false,
+      "retrieval_query": "What is the hourly rental price in Birr?",
+      "expanded_terms": [
+        "ዋጋ",
+        "ተመን",
+        "ብር",
+        "መጠን",
+        "rate",
+        "cost",
+        "amount"
+      ],
+      "selected_document": "Machinery_Rental_Agreement_Clean.pdf",
+      "retrieval_mode": "hybrid",
+      "retrieval_warning": null,
+      "retrieved_chunk_ids": [
+        304,
+        305,
+        306,
+        327,
+        329
+      ],
+      "retrieved_page_numbers": [
+        1,
+        1,
+        1,
+        2,
+        2
+      ],
+      "retrieved_clause_numbers": [
+        null,
+        "2.1",
+        "2.2",
+        "5.2",
+        "5.4"
+      ],
+      "retrieval_scores": [
+        0.4166,
+        0.4735,
+        0.4176,
+        0.4664,
+        0.4128
+      ],
+      "reranking_scores": [
+        3.3907,
+        2.2193,
+        2.0515,
+        1.8427,
+        1.6721
+      ],
+      "hit_rank": 1,
+      "retrieval_latency_s": 0.877,
+      "expect_status": "blank_field",
+      "dependency_ok": true,
+      "final_evidence_sent": [
+        {
+          "source_id": "S1",
+          "chunk_id": 304,
+          "page": 1,
+          "clause": null
+        },
+        {
+          "source_id": "S2",
+          "chunk_id": 305,
+          "page": 1,
+          "clause": "2.1"
+        },
+        {
+          "source_id": "S3",
+          "chunk_id": 306,
+          "page": 1,
+          "clause": "2.2"
+        }
+      ],
+      "model_name": "qwen3:4b",
+      "final_answer": "The hourly rental price in Birr is not specified in the provided evidence.",
+      "answer_source": "ollama",
+      "status": "insufficient_evidence",
+      "validation_result": "passed",
+      "attempts": 1,
+      "answer_correct": true,
+      "language_ok": true,
+      "citation_ok": true,
+      "question_echoed": false,
+      "exposed_reasoning": false,
+      "forbidden_hit": false,
+      "conversation_contamination": false,
+      "response_time_s": 28.88
+    },
+    {
+      "id": "mx_09_independent_am_after_price",
+      "corpus": "machinery",
+      "original_question": "በአንቀጽ 3.5 ላይ ምን ተገልጿል?",
+      "detected_language": "am",
+      "response_language": "am",
+      "dependency": "independent",
+      "used_history": false,
+      "retrieval_query": "በአንቀጽ 3.5 ላይ ምን ተገልጿል?",
+      "expanded_terms": [],
+      "selected_document": "Machinery_Rental_Agreement_Clean.pdf",
+      "retrieval_mode": "hybrid",
+      "retrieval_warning": null,
+      "retrieved_chunk_ids": [
+        311,
+        308,
+        313,
+        316,
+        317
+      ],
+      "retrieved_page_numbers": [
+        1,
+        1,
+        2,
+        2,
+        2
+      ],
+      "retrieved_clause_numbers": [
+        "3.5",
+        "3.2",
+        "3.7",
+        "3.10",
+        "3.11"
+      ],
+      "retrieval_scores": [
+        0.4424,
+        0.4614,
+        0.4294,
+        0.4263,
+        0.4137
+      ],
+      "reranking_scores": [
+        5.7027,
+        2.0027,
+        1.8865,
+        1.881,
+        1.8418
+      ],
+      "hit_rank": 1,
+      "retrieval_latency_s": 0.504,
+      "expect_status": "answered",
+      "dependency_ok": true,
+      "final_evidence_sent": [
+        {
+          "source_id": "S1",
+          "chunk_id": 311,
+          "page": 1,
+          "clause": "3.5"
+        },
+        {
+          "source_id": "S2",
+          "chunk_id": 308,
+          "page": 1,
+          "clause": "3.2"
+        },
+        {
+          "source_id": "S3",
+          "chunk_id": 313,
+          "page": 2,
+          "clause": "3.7"
+        }
+      ],
+      "model_name": "qwen3:4b",
+      "final_answer": "አከራይ ያከራየው መሳሪያ 24 ስዓት ባለሞላ ጊዜ ተጠግኖ የማይመለስ ከሆነ በምትኩ ሌላ መሳሪያ ከላቀረበ ውሉ ተቋርጦ መሳሪያው በመጀመሪያ ወደ ሳይቱ የተጓጓዘበት ወጪ ከሂሳብ ላይ የሚቀነስ ሲሆን የተበላሸውንም ማሽነሪ አከራይ በራሱ ወጪ ይመልሳል [S1]",
+      "answer_source": "ollama",
+      "status": "answered",
+      "validation_result": "passed",
+      "attempts": 1,
+      "answer_correct": true,
+      "language_ok": true,
+      "citation_ok": true,
+      "question_echoed": false,
+      "exposed_reasoning": false,
+      "forbidden_hit": false,
+      "conversation_contamination": false,
+      "response_time_s": 77.14
+    }
+  ]
+}

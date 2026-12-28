@@ -300,6 +300,7 @@ def main() -> int:
     parser.add_argument("--corpus", default="machinery", help="Target corpus filter (or 'all').")
     parser.add_argument("--doc-name", default="Machinery_Rental_Agreement_Clean.pdf")
     parser.add_argument("--max-questions", type=int, default=0)
+    parser.add_argument("--ids", default="", help="Optional comma-separated question IDs to run.")
     parser.add_argument("--out", default=str(HERE / "evaluation_report.json"))
     args = parser.parse_args()
 
@@ -313,6 +314,9 @@ def main() -> int:
     questions = _load_questions()
     if args.corpus != "all":
         questions = [q for q in questions if q.get("corpus") == args.corpus]
+    if args.ids.strip():
+        wanted = {x.strip() for x in args.ids.split(",") if x.strip()}
+        questions = [q for q in questions if q.get("id") in wanted]
     if args.max_questions > 0:
         questions = questions[: args.max_questions]
 

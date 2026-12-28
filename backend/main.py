@@ -1011,7 +1011,7 @@ def _retrieve_passages(
             query=search_query,
             limit=max(top_k, int(config.RETRIEVAL_TOP_K)) if use_ai else top_k,
             document_id=doc_id,
-            filter_weak_matches=not use_ai,
+            filter_weak_matches=use_ai,
             workspace=workspace,
         )
         for item in kw_hits:

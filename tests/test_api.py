@@ -20,6 +20,8 @@ from fastapi.testclient import TestClient
 
 os.environ.setdefault("SEARCH_MODE", "keyword")
 os.environ.setdefault("ENABLE_LLM_ANSWERS", "true")
+os.environ.setdefault("AMHARIC_ANSWER_MODE", "auto")
+os.environ.setdefault("ENABLE_RESPONSE_VALIDATION", "true")
 
 BACKEND_DIR = Path(__file__).resolve().parent.parent / "backend"
 if str(BACKEND_DIR) not in sys.path:
@@ -1112,11 +1114,13 @@ def test_option_a_hybrid_search_bytea_cache_rrf_and_isolation(
             return {"message": {"content": "Full-time staff get 16 days [HR_Benefits.docx, Page 1]."}}
 
     monkeypatch.setattr(httpx, "post", lambda *_a, **_kw: _FakeResp())
+    monkeypatch.setattr(config, "ENABLE_QUERY_EXPANSION", False)
 
     syn_resp = client.post(
         "/search",
         json={"query": "vacation holiday allowance", "use_ai": True},
     )
+    monkeypatch.setattr(config, "ENABLE_QUERY_EXPANSION", True)
     assert syn_resp.status_code == 200
     syn_data = syn_resp.json()
     assert syn_data["retrieval_mode"] == "semantic"

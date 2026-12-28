@@ -47,9 +47,7 @@ _ORTHO_TRANSLATION: Final[dict[int, str]] = {
 
 # Common non-initial/initial vowel-order spelling variants (for search only).
 _ORTHO_WORD_FIXES: Final[tuple[tuple[re.Pattern[str], str], ...]] = (
-    (re.compile(r"ስአት"), "ሰአት"),   # ስዓት / ሰዓት after family map
-    (re.compile(r"ስራ"), "ስራ"),
-    (re.compile(r"እንደገና"), "እንደገና"),
+    (re.compile(r"ስ[አኣ]ት"), "ሰኣት"),   # ስዓት / ሰዓት / ስአት / ሰአት -> ሰኣት
 )
 
 # Word-initial 4th-order `ሃ`/`ኣ` -> 1st-order `ሀ`/`አ` (modern Amharic pronunciation merger).
@@ -470,7 +468,7 @@ def ethiopic_ortho_regex(term: str) -> str:
                     parts.append(f"[{chr(base)}-{chr(base + 6)}]")
             else:
                 parts.append(rev_classes.get(ch, re.escape(ch)))
-        elif ch == "ሰ" and idx + 1 < len(norm) and norm[idx + 1] == "አ":
+        elif ch == "ሰ" and idx + 1 < len(norm) and norm[idx + 1] in ("አ", "ኣ"):
             parts.append("[ሰሠስ]")
         else:
             parts.append(rev_classes.get(ch, re.escape(ch)))
