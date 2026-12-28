@@ -6,18 +6,20 @@ from collections.abc import AsyncIterator, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 import json
+from pathlib import Path
 import re
 from typing import Any, Literal, Optional
 
-from fastapi import FastAPI, File, HTTPException, UploadFile, status
+from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 import ai_service
 import config
 import db
 import fact_extractor
+import ocr_utils
 from doc_utils import (
     FileTooLargeError,
     PDFProcessingError,
@@ -91,6 +93,134 @@ class CreateConversationRequest(BaseModel):
     document_id: Optional[int] = None
 
 
+class AuthRegisterRequest(BaseModel):
+    username: str = Field(..., min_length=2, max_length=64)
+    password: str = Field(..., min_length=6, max_length=128)
+    workspace: Optional[str] = Field(default=None, max_length=64)
+    role: Literal["admin", "member"] = "member"
+
+
+class AuthLoginRequest(BaseModel):
+    username: str = Field(..., min_length=1, max_length=64)
+    password: str = Field(..., min_length=1, max_length=128)
+
+
+_INDEX_EXECUTOR: Optional[ThreadPoolExecutor] = None
+
+
+def _get_index_executor() -> ThreadPoolExecutor:
+    global _INDEX_EXECUTOR
+    if _INDEX_EXECUTOR is None:
+        _INDEX_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="tarvis-idx")
+    return _INDEX_EXECUTOR
+
+
+def _extract_bearer_token(authorization: Optional[str]) -> str:
+    if not authorization:
+        return ""
+    parts = authorization.strip().split(" ", 1)
+    if len(parts) == 2 and parts[0].lower() == "bearer":
+        return parts[1].strip()
+    return ""
+
+
+def get_current_user(
+    authorization: Optional[str] = Header(default=None),
+) -> dict[str, Any]:
+    """Enforce bearer-token auth when AUTH_ENABLED=true; default local user otherwise."""
+    if not config.AUTH_ENABLED:
+        return {
+            "id": None,
+            "username": "local",
+            "role": "admin",
+            "workspace": config.DEFAULT_WORKSPACE,
+            "auth_enabled": False,
+        }
+    token = _extract_bearer_token(authorization)
+    user = db.get_user_by_session_token(token)
+    if user is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authentication required.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    return {**user, "auth_enabled": True}
+
+
+def _scope_workspace(user: dict[str, Any]) -> Optional[str]:
+    """Return workspace filter for queries (None only when auth is disabled)."""
+    if not config.AUTH_ENABLED:
+        return None
+    return str(user.get("workspace") or config.DEFAULT_WORKSPACE)
+
+
+def _save_original_file(doc_id: int, file_hash: str, file_type: str, file_bytes: bytes) -> str:
+    config.ORIGINALS_DIR.mkdir(parents=True, exist_ok=True)
+    ext = f".{file_type.lower().lstrip('.')}"
+    path = config.ORIGINALS_DIR / f"{doc_id}_{file_hash[:12]}{ext}"
+    path.write_bytes(file_bytes)
+    return str(path)
+
+
+def _delete_original_file(original_path: Optional[str]) -> None:
+    if not original_path:
+        return
+    try:
+        target = Path(original_path).resolve()
+        root = config.ORIGINALS_DIR.resolve()
+        if str(target).startswith(str(root)) and target.exists():
+            target.unlink(missing_ok=True)
+    except Exception:
+        pass
+
+
+def _extraction_version_for(file_type: str) -> str:
+    return (
+        config.PDF_EXTRACTION_VERSION
+        if file_type.lower() == "pdf"
+        else config.DOCX_EXTRACTION_VERSION
+    )
+
+
+def _run_document_indexing_job(job_id: int, document_id: int) -> None:
+    """Idempotent background worker: embeds only chunks missing vectors."""
+    db.update_indexing_job(job_id, status="running", increment_attempts=True)
+    db.update_document_metadata(document_id, index_status="indexing")
+    model = config.EMBEDDING_MODEL
+    embedded_total = 0
+    try:
+        while True:
+            missing = db.get_unembedded_chunks_for_document(
+                document_id,
+                model_name=model,
+                limit=max(1, config.EMBEDDING_BATCH_SIZE * 4),
+            )
+            if not missing:
+                break
+            texts = [str(row["content"]) for row in missing]
+            vectors = ai_service.generate_embeddings(texts, is_query=False)
+            pairs = [(int(row["id"]), vec) for row, vec in zip(missing, vectors)]
+            embedded_total += db.save_chunk_embeddings(pairs, model_name=model)
+        doc = db.get_document(document_id)
+        total_chunks = int(doc["chunk_count"]) if doc else embedded_total
+        db.update_indexing_job(
+            job_id,
+            status="completed",
+            embedded_chunks=total_chunks,
+            error_message="",
+        )
+        db.update_document_metadata(document_id, index_status="ready")
+    except Exception as exc:
+        final_status = "partial" if embedded_total > 0 else "failed"
+        db.update_indexing_job(
+            job_id,
+            status=final_status,
+            embedded_chunks=embedded_total,
+            error_message=str(exc)[:400],
+        )
+        db.update_document_metadata(document_id, index_status=final_status)
+
+
 async def _read_upload_with_limit(file: UploadFile, max_size_bytes: int) -> bytes:
     """Read an uploaded file incrementally and abort as soon as it exceeds max_size_bytes."""
     buffer = bytearray()
@@ -109,6 +239,10 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     """Initialize PostgreSQL FTS tables and indexes cleanly on startup."""
     db.init_db()
     yield
+    global _INDEX_EXECUTOR
+    if _INDEX_EXECUTOR is not None:
+        _INDEX_EXECUTOR.shutdown(wait=False)
+        _INDEX_EXECUTOR = None
 
 
 app = FastAPI(
@@ -133,14 +267,77 @@ def health() -> dict[str, str]:
     return {"status": "ok", "mode": config.SEARCH_MODE}
 
 
+@app.post("/auth/register", status_code=status.HTTP_201_CREATED)
+def auth_register(
+    payload: AuthRegisterRequest,
+    authorization: Optional[str] = Header(default=None),
+) -> dict[str, Any]:
+    """Bootstrap the first admin user, or let an admin create workspace users."""
+    existing = db.count_users()
+    role = payload.role
+    workspace = (payload.workspace or config.DEFAULT_WORKSPACE).strip()
+    if existing == 0:
+        role = "admin"
+    elif config.AUTH_ENABLED:
+        token = _extract_bearer_token(authorization)
+        caller = db.get_user_by_session_token(token)
+        if caller is None or caller["role"] != "admin":
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Admin access required to register users.",
+            )
+    try:
+        user = db.create_user(
+            username=payload.username,
+            password=payload.password,
+            role=role,
+            workspace=workspace,
+        )
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Unable to create user: {exc}",
+        ) from exc
+    return {"user": user}
+
+
+@app.post("/auth/login")
+def auth_login(payload: AuthLoginRequest) -> dict[str, Any]:
+    """Authenticate with username/password and issue a bearer session token."""
+    user = db.authenticate_user(payload.username, payload.password)
+    if user is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid username or password.",
+        )
+    token = db.create_session(user["id"], ttl_hours=config.AUTH_SESSION_TTL_HOURS)
+    return {"token": token, "user": user}
+
+
+@app.post("/auth/logout")
+def auth_logout(authorization: Optional[str] = Header(default=None)) -> dict[str, bool]:
+    token = _extract_bearer_token(authorization)
+    if token:
+        db.delete_session(token)
+    return {"logged_out": True}
+
+
+@app.get("/auth/me")
+def auth_me(user: dict[str, Any] = Depends(get_current_user)) -> dict[str, Any]:
+    return {"user": user}
+
+
 @app.get("/ai/status")
 def ai_status() -> dict[str, Any]:
-    """Report optional Ollama availability without affecting /health."""
+    """Report optional Ollama & OCR availability without affecting /health."""
+    ocr = ocr_utils.get_ocr_status()
     if not config.is_ai_mode():
         return {
             "enabled": False,
             "hybrid_search": False,
             "vector_search": False,
+            "auth_enabled": config.AUTH_ENABLED,
+            "ocr": ocr,
             "model": config.OLLAMA_MODEL,
             "embedding_model": config.EMBEDDING_MODEL,
             "ollama": None,
@@ -150,6 +347,8 @@ def ai_status() -> dict[str, Any]:
         "llm_answers": config.ENABLE_LLM_ANSWERS,
         "hybrid_search": config.is_hybrid_search_enabled(),
         "vector_search": config.ENABLE_VECTOR_SEARCH,
+        "auth_enabled": config.AUTH_ENABLED,
+        "ocr": ocr,
         "model": config.OLLAMA_MODEL if config.ENABLE_LLM_ANSWERS else None,
         "embedding_model": config.EMBEDDING_MODEL,
         "ollama": ai_service.check_ollama_status(),
@@ -157,7 +356,9 @@ def ai_status() -> dict[str, Any]:
 
 
 @app.get("/embeddings/status")
-def embeddings_status() -> dict[str, Any]:
+def embeddings_status(
+    user: dict[str, Any] = Depends(get_current_user),
+) -> dict[str, Any]:
     """Return indexing counts for Option A local BYTEA embeddings."""
     if not config.is_hybrid_search_enabled():
         return {
@@ -167,76 +368,281 @@ def embeddings_status() -> dict[str, Any]:
             "embedded_chunks": 0,
             "missing_chunks": 0,
         }
-    stats = db.get_embedding_stats(config.EMBEDDING_MODEL)
+    stats = db.get_embedding_stats(
+        config.EMBEDDING_MODEL,
+        workspace=_scope_workspace(user),
+    )
     return {"enabled": True, **stats}
 
 
 @app.post("/embeddings/backfill")
-def backfill_embeddings() -> dict[str, Any]:
-    """Generate missing nomic-embed-text vectors for already-uploaded documents."""
+def backfill_embeddings(
+    user: dict[str, Any] = Depends(get_current_user),
+) -> dict[str, Any]:
+    """Generate missing vectors for already-uploaded documents."""
     if not config.is_hybrid_search_enabled():
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Hybrid search is not enabled. Set SEARCH_MODE=ai and ENABLE_HYBRID_SEARCH=true.",
         )
 
+    ws = _scope_workspace(user)
     model = config.EMBEDDING_MODEL
     indexed_now = 0
     try:
-        while True:
-            missing = db.get_unembedded_chunks(model, limit=config.EMBEDDING_BATCH_SIZE * 4)
-            if not missing:
-                break
-            texts = [str(row["content"]) for row in missing]
-            vectors = ai_service.generate_embeddings(texts, is_query=False)
-            pairs = [(int(row["id"]), vec) for row, vec in zip(missing, vectors)]
-            indexed_now += db.save_chunk_embeddings(pairs, model_name=model)
+        if ws is None:
+            while True:
+                missing = db.get_unembedded_chunks(model, limit=config.EMBEDDING_BATCH_SIZE * 4)
+                if not missing:
+                    break
+                texts = [str(row["content"]) for row in missing]
+                vectors = ai_service.generate_embeddings(texts, is_query=False)
+                pairs = [(int(row["id"]), vec) for row, vec in zip(missing, vectors)]
+                indexed_now += db.save_chunk_embeddings(pairs, model_name=model)
+        else:
+            for doc in db.list_documents(workspace=ws):
+                while True:
+                    missing = db.get_unembedded_chunks_for_document(
+                        int(doc["id"]), model_name=model, limit=config.EMBEDDING_BATCH_SIZE * 4
+                    )
+                    if not missing:
+                        break
+                    texts = [str(row["content"]) for row in missing]
+                    vectors = ai_service.generate_embeddings(texts, is_query=False)
+                    pairs = [(int(row["id"]), vec) for row, vec in zip(missing, vectors)]
+                    indexed_now += db.save_chunk_embeddings(pairs, model_name=model)
     except ai_service.OllamaError as exc:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail=str(exc),
         ) from exc
 
-    stats = db.get_embedding_stats(model)
+    stats = db.get_embedding_stats(model, workspace=ws)
     return {"indexed_now": indexed_now, **stats}
 
 
+@app.get("/jobs")
+def get_jobs(user: dict[str, Any] = Depends(get_current_user)) -> dict[str, list[dict[str, Any]]]:
+    """List background indexing jobs visible to the current workspace."""
+    return {"jobs": db.list_indexing_jobs(workspace=_scope_workspace(user))}
+
+
+@app.get("/jobs/{job_id}")
+def get_job(job_id: int, user: dict[str, Any] = Depends(get_current_user)) -> dict[str, Any]:
+    job = db.get_indexing_job(job_id, workspace=_scope_workspace(user))
+    if job is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Job not found.")
+    return {"job": job}
+
+
+@app.post("/jobs/{job_id}/retry", status_code=status.HTTP_202_ACCEPTED)
+def retry_job(job_id: int, user: dict[str, Any] = Depends(get_current_user)) -> dict[str, Any]:
+    job = db.get_indexing_job(job_id, workspace=_scope_workspace(user))
+    if job is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Job not found.")
+    if not config.is_hybrid_search_enabled():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Hybrid indexing is not enabled.",
+        )
+    db.update_indexing_job(job_id, status="pending", error_message="")
+    _get_index_executor().submit(_run_document_indexing_job, job_id, int(job["document_id"]))
+    return {"job": db.get_indexing_job(job_id, workspace=_scope_workspace(user))}
+
+
 @app.get("/documents")
-def get_documents() -> dict[str, list[dict[str, Any]]]:
-    """List uploaded PDFs ordered newest first."""
-    return {"documents": db.list_documents()}
+def get_documents(
+    user: dict[str, Any] = Depends(get_current_user),
+) -> dict[str, list[dict[str, Any]]]:
+    """List uploaded documents ordered newest first within the active workspace."""
+    return {"documents": db.list_documents(workspace=_scope_workspace(user))}
+
+
+@app.get("/documents/{document_id}/original")
+def download_original_document(
+    document_id: int,
+    user: dict[str, Any] = Depends(get_current_user),
+) -> FileResponse:
+    """Download the durable original file for an authorized document."""
+    doc = db.get_document(document_id, workspace=_scope_workspace(user))
+    if doc is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Document not found.")
+    original_path = doc.get("original_path")
+    if not original_path or not Path(original_path).exists():
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Original file is not stored for this document.",
+        )
+    return FileResponse(path=original_path, filename=str(doc["filename"]))
+
+
+@app.post("/documents/{document_id}/reprocess")
+def reprocess_document(
+    document_id: int,
+    async_index: bool = Query(default=False),
+    user: dict[str, Any] = Depends(get_current_user),
+) -> dict[str, Any]:
+    """Re-extract and atomically replace chunks from the stored original (rollback-safe)."""
+    ws = _scope_workspace(user)
+    doc = db.get_document(document_id, workspace=ws)
+    if doc is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Document not found.")
+    original_path = doc.get("original_path")
+    if not original_path or not Path(original_path).exists():
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Original file is not available for reprocessing.",
+        )
+
+    file_bytes = Path(original_path).read_bytes()
+    file_type = str(doc.get("file_type") or "pdf")
+    try:
+        page_count, chunks, extraction_report = extract_and_chunk_document_report(
+            file_bytes,
+            file_type=file_type,
+            chunk_size=config.CHUNK_SIZE,
+            chunk_overlap=config.CHUNK_OVERLAP,
+        )
+    except PDFProcessingError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
+    embeddings: Optional[list[list[float]]] = None
+    embedding_model: Optional[str] = None
+    embedding_warning: Optional[str] = None
+    index_status = "ready"
+    if config.is_hybrid_search_enabled() and not async_index:
+        embedding_model = config.EMBEDDING_MODEL
+        try:
+            embeddings = ai_service.generate_embeddings(
+                [str(c["content"]) for c in chunks],
+                is_query=False,
+            )
+        except ai_service.OllamaError as exc:
+            embeddings = None
+            embedding_warning = str(exc)
+            index_status = "pending"
+    elif config.is_hybrid_search_enabled() and async_index:
+        index_status = "pending"
+
+    updated = db.replace_document_chunks(
+        document_id=document_id,
+        page_count=page_count,
+        chunks=chunks,
+        embeddings=embeddings,
+        embedding_model=embedding_model,
+        extraction_version=_extraction_version_for(file_type),
+        index_status=index_status,
+        extraction_warnings=extraction_report.get("warnings") or [],
+    )
+    job = None
+    if config.is_hybrid_search_enabled() and async_index:
+        job = db.create_indexing_job(
+            document_id=document_id,
+            total_chunks=len(chunks),
+            workspace=str(doc["workspace"]),
+        )
+        _get_index_executor().submit(_run_document_indexing_job, int(job["id"]), document_id)
+
+    payload: dict[str, Any] = {
+        "document": updated,
+        "extraction_report": extraction_report,
+    }
+    if job is not None:
+        payload["job"] = job
+    if embedding_warning:
+        payload["embedding_warning"] = embedding_warning
+    return payload
+
+
+@app.post("/documents/{document_id}/summarize")
+def summarize_document(
+    document_id: int,
+    user: dict[str, Any] = Depends(get_current_user),
+) -> dict[str, Any]:
+    """Summarize the entire document in ordered stages across beginning, middle, and end."""
+    ws = _scope_workspace(user)
+    doc = db.get_document(document_id, workspace=ws)
+    if doc is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Document not found.")
+    chunks = db.get_all_chunks_for_document(document_id, workspace=ws)
+    skipped_pages: list[int] = []
+    indexed_pages = {int(c["page_number"]) for c in chunks}
+    for pno in range(1, int(doc["page_count"]) + 1):
+        if pno not in indexed_pages:
+            skipped_pages.append(pno)
+    try:
+        return ai_service.summarize_document_staged(
+            filename=str(doc["filename"]),
+            chunks=chunks,
+            skipped_pages=skipped_pages,
+        )
+    except ai_service.OllamaError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(exc),
+        ) from exc
 
 
 @app.delete("/documents/{document_id}")
-def remove_document(document_id: int) -> dict[str, Any]:
-    """Delete an uploaded document and cascade-delete all of its chunks."""
-    deleted = db.delete_document(document_id)
+def remove_document(
+    document_id: int,
+    user: dict[str, Any] = Depends(get_current_user),
+) -> dict[str, Any]:
+    """Delete an uploaded document, its chunks, vectors, and durable original file."""
+    ws = _scope_workspace(user)
+    doc = db.get_document(document_id, workspace=ws)
+    if doc is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Document not found.",
+        )
+    deleted = db.delete_document(document_id, workspace=ws)
     if not deleted:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Document not found.",
         )
+    _delete_original_file(doc.get("original_path"))
     return {"deleted": True, "id": document_id}
 
 
 @app.get("/conversations")
-def get_conversations() -> dict[str, list[dict[str, Any]]]:
-    """List saved chat threads newest first."""
-    return {"conversations": db.list_conversations()}
+def get_conversations(
+    user: dict[str, Any] = Depends(get_current_user),
+) -> dict[str, list[dict[str, Any]]]:
+    """List saved chat threads newest first within the active workspace."""
+    return {"conversations": db.list_conversations(workspace=_scope_workspace(user))}
 
 
 @app.post("/conversations", status_code=status.HTTP_201_CREATED)
-def new_conversation(payload: Optional[CreateConversationRequest] = None) -> dict[str, Any]:
+def new_conversation(
+    payload: Optional[CreateConversationRequest] = None,
+    user: dict[str, Any] = Depends(get_current_user),
+) -> dict[str, Any]:
     """Create a new persistent chat thread."""
     title = payload.title if payload and payload.title else "New chat"
     doc_id = payload.document_id if payload else None
-    return {"conversation": db.create_conversation(title=title, document_id=doc_id)}
+    ws = str(user.get("workspace") or config.DEFAULT_WORKSPACE)
+    return {
+        "conversation": db.create_conversation(
+            title=title,
+            document_id=doc_id,
+            workspace=ws,
+            owner_user_id=user.get("id"),
+        )
+    }
 
 
 @app.get("/conversations/{conversation_id}")
-def get_conversation(conversation_id: int) -> dict[str, Any]:
-    """Return a saved conversation and its ordered message history."""
-    conv = db.get_conversation_with_messages(conversation_id)
+def get_conversation(
+    conversation_id: int,
+    user: dict[str, Any] = Depends(get_current_user),
+) -> dict[str, Any]:
+    """Return a saved conversation and re-hydrated live authorized source text."""
+    conv = db.get_conversation_with_messages(
+        conversation_id,
+        workspace=_scope_workspace(user),
+    )
     if conv is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -246,9 +652,15 @@ def get_conversation(conversation_id: int) -> dict[str, Any]:
 
 
 @app.delete("/conversations/{conversation_id}")
-def remove_conversation(conversation_id: int) -> dict[str, Any]:
+def remove_conversation(
+    conversation_id: int,
+    user: dict[str, Any] = Depends(get_current_user),
+) -> dict[str, Any]:
     """Delete a saved chat thread and cascade-delete its messages."""
-    deleted = db.delete_conversation(conversation_id)
+    deleted = db.delete_conversation(
+        conversation_id,
+        workspace=_scope_workspace(user),
+    )
     if not deleted:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -258,10 +670,13 @@ def remove_conversation(conversation_id: int) -> dict[str, Any]:
 
 
 @app.post("/upload", status_code=status.HTTP_201_CREATED)
-async def upload_document(file: UploadFile = File(...)) -> dict[str, Any]:
+async def upload_document(
+    file: UploadFile = File(...),
+    async_index: bool = Query(default=False),
+    user: dict[str, Any] = Depends(get_current_user),
+) -> dict[str, Any]:
     """Validate, deduplicate, extract page-by-page, chunk, and store PDF or Word docs."""
     try:
-        # Reject unsupported extensions before reading the body.
         validate_document_extension(file.filename)
         file_bytes = await _read_upload_with_limit(file, config.MAX_FILE_SIZE_BYTES)
         safe_filename, file_type = validate_document_bytes(
@@ -274,8 +689,10 @@ async def upload_document(file: UploadFile = File(...)) -> dict[str, Any]:
     finally:
         await file.close()
 
+    ws = str(user.get("workspace") or config.DEFAULT_WORKSPACE)
+    ws_filter = _scope_workspace(user)
     file_hash = compute_sha256(file_bytes)
-    if db.document_exists_by_hash(file_hash):
+    if db.document_exists_by_hash(file_hash, workspace=ws_filter):
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="This document has already been uploaded.",
@@ -291,18 +708,18 @@ async def upload_document(file: UploadFile = File(...)) -> dict[str, Any]:
     except PDFProcessingError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
 
-    # Generate embeddings automatically for Option A hybrid search or opt-in pgvector.
-    # If Ollama is temporarily offline in Option A hybrid mode, upload still succeeds
-    # and the user can click "Index" later to backfill vectors.
     embeddings: Optional[list[list[float]]] = None
     embedding_model: Optional[str] = None
     embedding_warning: Optional[str] = None
+    index_status = "ready"
     if config.is_vector_search_enabled():
         embedding_model = config.EMBEDDING_MODEL
         embeddings = ai_service.generate_embeddings(
             [str(chunk["content"]) for chunk in chunks],
             is_query=False,
         )
+    elif config.is_hybrid_search_enabled() and async_index:
+        index_status = "pending"
     elif config.is_hybrid_search_enabled():
         embedding_model = config.EMBEDDING_MODEL
         try:
@@ -313,6 +730,7 @@ async def upload_document(file: UploadFile = File(...)) -> dict[str, Any]:
         except ai_service.OllamaError as exc:
             embeddings = None
             embedding_warning = str(exc)
+            index_status = "pending"
 
     try:
         document = db.save_document_with_chunks(
@@ -324,12 +742,34 @@ async def upload_document(file: UploadFile = File(...)) -> dict[str, Any]:
             chunks=chunks,
             embeddings=embeddings,
             embedding_model=embedding_model,
+            workspace=ws,
+            owner_user_id=user.get("id"),
+            extraction_version=_extraction_version_for(file_type),
+            index_status=index_status,
+            extraction_warnings=extraction_report.get("warnings") or [],
         )
     except db.DuplicateDocumentError as exc:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="This document has already been uploaded.",
         ) from exc
+
+    # Persist durable original copy for authorized download & future reprocessing.
+    try:
+        orig_path = _save_original_file(int(document["id"]), file_hash, file_type, file_bytes)
+        db.update_document_metadata(int(document["id"]), original_path=orig_path)
+        document["original_path"] = orig_path
+    except Exception:
+        pass
+
+    job = None
+    if config.is_hybrid_search_enabled() and async_index:
+        job = db.create_indexing_job(
+            document_id=int(document["id"]),
+            total_chunks=len(chunks),
+            workspace=ws,
+        )
+        _get_index_executor().submit(_run_document_indexing_job, int(job["id"]), int(document["id"]))
 
     payload: dict[str, Any] = {
         "mode": config.SEARCH_MODE,
@@ -338,6 +778,8 @@ async def upload_document(file: UploadFile = File(...)) -> dict[str, Any]:
         "chunks_embedded": document.get("embedded_count", 0),
         "extraction_report": extraction_report,
     }
+    if job is not None:
+        payload["job"] = job
     if extraction_report.get("warnings"):
         payload["warnings"] = extraction_report["warnings"]
     if embedding_warning:
@@ -365,11 +807,12 @@ def _run_hybrid_retrieval(
     cleaned_query: str,
     top_k: int,
     scoped_doc_id: Optional[int],
+    workspace: Optional[str] = None,
 ) -> tuple[list[dict[str, Any]], str, Optional[str]]:
     """Run PostgreSQL FTS and Ollama embedding similarity in parallel, fused via RRF."""
     cand_limit = max(top_k * 2, 10)
     model = config.EMBEDDING_MODEL
-    embed_stats = db.get_embedding_stats(model)
+    embed_stats = db.get_embedding_stats(model, workspace=workspace)
 
     if embed_stats["embedded_chunks"] == 0:
         kw_only = db.search_chunks_keyword(
@@ -377,6 +820,7 @@ def _run_hybrid_retrieval(
             limit=top_k,
             document_id=scoped_doc_id,
             filter_weak_matches=True,
+            workspace=workspace,
         )
         for item in kw_only:
             item.setdefault("match_type", "keyword")
@@ -401,6 +845,7 @@ def _run_hybrid_retrieval(
             cand_limit,
             scoped_doc_id,
             filter_weak_matches=False,
+            workspace=workspace,
         )
         emb_future = pool.submit(ai_service.embed_query_cached, cleaned_query)
         kw_results = kw_future.result()
@@ -415,6 +860,7 @@ def _run_hybrid_retrieval(
             limit=top_k,
             document_id=scoped_doc_id,
             filter_weak_matches=True,
+            workspace=workspace,
         )
         for item in filtered_kw:
             item.setdefault("match_type", "keyword")
@@ -427,6 +873,7 @@ def _run_hybrid_retrieval(
         limit=cand_limit,
         document_id=scoped_doc_id,
         min_score=config.HYBRID_MIN_SEMANTIC_SCORE,
+        workspace=workspace,
     )
 
     if not kw_results and not sem_results:
@@ -455,6 +902,7 @@ def _retrieve_passages(
     requested_document_id: Optional[int],
     *,
     use_ai: bool,
+    workspace: Optional[str] = None,
 ) -> tuple[
     list[dict[str, Any]],
     bool,
@@ -465,10 +913,13 @@ def _retrieve_passages(
     Optional[str],
 ]:
     """Retrieve strictly scoped knowledge-base passages across PDF and Word docs."""
-    docs = db.list_documents()
+    docs = db.list_documents(workspace=workspace)
     docs_by_id = {int(d["id"]): d for d in docs}
     scoped_doc_id = requested_document_id
     ambiguous_docs: list[dict[str, Any]] = []
+
+    if scoped_doc_id is not None and int(scoped_doc_id) not in docs_by_id and workspace is not None:
+        return [], False, scoped_doc_id, None, [], "forbidden", None
 
     if scoped_doc_id is None:
         inferred_id, matched_ambiguous = infer_document_scope_from_query(cleaned_query, docs)
@@ -494,12 +945,13 @@ def _retrieve_passages(
 
     def _run_search(doc_id: Optional[int]) -> tuple[list[dict[str, Any]], str, Optional[str]]:
         if use_ai and config.is_hybrid_search_enabled():
-            return _run_hybrid_retrieval(search_query, top_k, doc_id)
+            return _run_hybrid_retrieval(search_query, top_k, doc_id, workspace=workspace)
         kw_hits = db.search_chunks_keyword(
             query=search_query,
             limit=top_k,
             document_id=doc_id,
             filter_weak_matches=use_ai,
+            workspace=workspace,
         )
         for item in kw_hits:
             item.setdefault("match_type", "keyword")
@@ -515,6 +967,7 @@ def _retrieve_passages(
             query=cleaned_query,
             limit=config.AI_MAX_CONTEXT_PASSAGES,
             document_id=scoped_doc_id,
+            workspace=workspace,
         )
         for item in results:
             item.setdefault("match_type", "fallback")
@@ -523,6 +976,7 @@ def _retrieve_passages(
         if used_fallback_context:
             retrieval_mode = "fallback"
 
+    results = ai_service.attach_source_ids(results)
     return (
         results,
         used_fallback_context,
@@ -535,8 +989,11 @@ def _retrieve_passages(
 
 
 @app.post("/search")
-def search(payload: SearchRequest) -> dict[str, Any]:
-    """Search indexed PDF chunks and return ranked highlighted passages."""
+def search(
+    payload: SearchRequest,
+    user: dict[str, Any] = Depends(get_current_user),
+) -> dict[str, Any]:
+    """Search indexed document chunks and return ranked highlighted passages."""
     cleaned_query = payload.query.strip()
     if not cleaned_query:
         raise HTTPException(
@@ -544,6 +1001,7 @@ def search(payload: SearchRequest) -> dict[str, Any]:
             detail="Search query cannot be empty.",
         )
 
+    ws = _scope_workspace(user)
     top_k = payload.limit if payload.limit is not None else config.SEARCH_TOP_K
     use_ai = payload.use_ai if payload.use_ai is not None else config.is_ai_mode()
     history_dicts = (
@@ -569,6 +1027,7 @@ def search(payload: SearchRequest) -> dict[str, Any]:
         top_k=top_k,
         requested_document_id=payload.document_id,
         use_ai=use_ai,
+        workspace=ws,
     )
 
     if ambiguous_docs:
@@ -627,7 +1086,10 @@ def _make_chat_title(question: str) -> str:
 
 
 @app.post("/chat/stream")
-def chat_stream(payload: SearchRequest) -> StreamingResponse:
+def chat_stream(
+    payload: SearchRequest,
+    user: dict[str, Any] = Depends(get_current_user),
+) -> StreamingResponse:
     """Stream RAG answer tokens as NDJSON right after returning retrieved sources."""
     cleaned_query = payload.query.strip()
     if not cleaned_query:
@@ -636,6 +1098,7 @@ def chat_stream(payload: SearchRequest) -> StreamingResponse:
             detail="Search query cannot be empty.",
         )
 
+    ws = _scope_workspace(user)
     history_dicts = (
         [msg.model_dump() for msg in payload.history]
         if payload.history
@@ -643,7 +1106,7 @@ def chat_stream(payload: SearchRequest) -> StreamingResponse:
     )
     conv_id = payload.conversation_id
     if conv_id is not None:
-        existing_conv = db.get_conversation_with_messages(conv_id)
+        existing_conv = db.get_conversation_with_messages(conv_id, workspace=ws)
         if existing_conv is None:
             conv_id = None
         else:
@@ -672,6 +1135,7 @@ def chat_stream(payload: SearchRequest) -> StreamingResponse:
         top_k=top_k,
         requested_document_id=payload.document_id,
         use_ai=use_ai,
+        workspace=ws,
     )
 
     def _event_stream() -> Iterator[str]:
@@ -712,6 +1176,7 @@ def chat_stream(payload: SearchRequest) -> StreamingResponse:
 
         collected_tokens: list[str] = []
         stream_err: Optional[str] = None
+        usage_meta: Optional[dict[str, Any]] = None
 
         if ambiguous_docs:
             clarify = _format_ambiguity_message(cleaned_query, ambiguous_docs)
@@ -725,7 +1190,7 @@ def chat_stream(payload: SearchRequest) -> StreamingResponse:
                     mode="ai" if use_ai else "keyword",
                     sources=[],
                 )
-            yield _ndjson_line({"type": "done"})
+            yield _ndjson_line({"type": "done", "usage": None})
             return
 
         if not use_ai:
@@ -744,7 +1209,7 @@ def chat_stream(payload: SearchRequest) -> StreamingResponse:
                     mode="keyword",
                     sources=results,
                 )
-            yield _ndjson_line({"type": "done"})
+            yield _ndjson_line({"type": "done", "usage": None})
             return
 
         if not results:
@@ -764,13 +1229,23 @@ def chat_stream(payload: SearchRequest) -> StreamingResponse:
             yield _ndjson_line({"type": "token", "text": extractive})
         else:
             try:
-                for token in ai_service.stream_answer(
+                for event in ai_service.stream_answer_events(
                     query=cleaned_query,
                     passages=results,
                     history=history_dicts,
                 ):
-                    collected_tokens.append(token)
-                    yield _ndjson_line({"type": "token", "text": token})
+                    if event["type"] == "token":
+                        collected_tokens.append(str(event["text"]))
+                        yield _ndjson_line({"type": "token", "text": str(event["text"])})
+                    elif event["type"] == "usage":
+                        usage_meta = {
+                            k: v for k, v in event.items() if k != "type"
+                        }
+                        if usage_meta.get("incomplete"):
+                            stream_err = (
+                                "Response was incomplete (stopped early or reached length limit)."
+                            )
+                            yield _ndjson_line({"type": "error", "error": stream_err})
             except ai_service.OllamaError as exc:
                 stream_err = str(exc)
                 yield _ndjson_line({"type": "error", "error": stream_err})
@@ -792,7 +1267,7 @@ def chat_stream(payload: SearchRequest) -> StreamingResponse:
                 ai_error=stream_err,
             )
 
-        yield _ndjson_line({"type": "done"})
+        yield _ndjson_line({"type": "done", "usage": usage_meta})
 
     return StreamingResponse(
         _event_stream(),

@@ -16,12 +16,15 @@ from collections.abc import Iterator
 from functools import lru_cache
 from typing import Any, Optional
 import json
+import logging
 import re
 
 import config
 import fact_extractor
 
 from pdf_utils import contains_ethiopic
+
+logger = logging.getLogger(__name__)
 
 NO_MATCH_ANSWER = (
     "I couldn't find any matching passages in your uploaded PDFs for that question. "
@@ -35,7 +38,9 @@ SYSTEM_PROMPT_BILINGUAL = (
     "Always match the user's requested language strictly: "
     "if the question is in Amharic (or asks for Amharic), write your ENTIRE answer in clear, natural Amharic (አማርኛ) script ONLY — do NOT answer in English. "
     "If the question is in English, answer in English. "
-    "Preserve exact names, phone numbers, emails, dates, numbers, and [filename, Page N] citations verbatim. "
+    "Cite every supported claim using ONLY the short source IDs provided (for example [S1] or [S2]). "
+    "Never invent source IDs or copy filenames/page numbers that were not supplied. "
+    "Preserve exact names, phone numbers, emails, dates, and numbers verbatim. "
     "If the requested fact is not present in the excerpts, state that briefly in the same language as the question."
 )
 
@@ -46,7 +51,8 @@ SYSTEM_PROMPT_ENGLISH = (
     "Always write your explanation in clear, natural English even when the question or document is in Amharic. "
     "Quote exact Amharic names, party fields, numbers, phone numbers, dates, and key terms verbatim when helpful, "
     "and note if a template field is blank/unfilled. "
-    "Cite sources as [filename, Page N]. "
+    "Cite every supported claim using ONLY the short source IDs provided (for example [S1] or [S2]). "
+    "Never invent source IDs. "
     "If the requested fact is not present in the excerpts, say so briefly."
 )
 
@@ -302,6 +308,111 @@ def _is_unhelpful_reply(role: str, content: str) -> bool:
     return bool(_UNHELPFUL_REPLY_RE.search(content))
 
 
+_SOURCE_ID_TOKEN_RE = re.compile(r"\[S(\d+)(?:\s*,\s*S(\d+))*\]")
+_SINGLE_SID_RE = re.compile(r"S(\d+)")
+
+
+def attach_source_ids(passages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Assign short immutable 1-based source IDs ('S1', 'S2', ...) to supplied passages."""
+    out: list[dict[str, Any]] = []
+    for idx, p in enumerate(passages, start=1):
+        copy = dict(p)
+        copy["source_id"] = f"S{idx}"
+        out.append(copy)
+    return out
+
+
+def estimate_tokens(text: str) -> int:
+    """Conservative bilingual token estimator (Ethiopic fragments heavier than ASCII)."""
+    if not text:
+        return 0
+    eth = sum(1 for ch in text if "\u1200" <= ch <= "\u137F")
+    other = len(text) - eth
+    return max(1, int(eth * 0.75 + other * 0.28) + 1)
+
+
+def resolve_and_validate_citations(
+    answer: str,
+    supplied_passages: list[dict[str, Any]],
+) -> tuple[str, list[int], list[str]]:
+    """Validate [S#] citations strictly against supplied passages.
+
+    - Preserves valid [S1] / [S2] IDs and records their exact chunk_ids.
+    - Strips unsupported/hallucinated IDs (e.g. [S99]).
+    Returns (cleaned_answer, cited_chunk_ids, dropped_invalid_ids).
+    """
+    valid_map: dict[str, int | None] = {}
+    for idx, p in enumerate(supplied_passages, start=1):
+        sid = str(p.get("source_id") or f"S{idx}")
+        valid_map[sid] = int(p["chunk_id"]) if p.get("chunk_id") is not None else None
+
+    cited_ids: list[int] = []
+    seen_cids: set[int] = set()
+    dropped: list[str] = []
+
+    def _replace(match: re.Match[str]) -> str:
+        raw_sids = _SINGLE_SID_RE.findall(match.group(0))
+        kept: list[str] = []
+        for num in raw_sids:
+            sid = f"S{num}"
+            if sid in valid_map:
+                kept.append(sid)
+                cid = valid_map[sid]
+                if cid is not None and cid not in seen_cids:
+                    seen_cids.add(cid)
+                    cited_ids.append(cid)
+            else:
+                dropped.append(sid)
+        if not kept:
+            return ""
+        return " ".join(f"[{sid}]" for sid in kept)
+
+    cleaned = _SOURCE_ID_TOKEN_RE.sub(_replace, answer or "")
+    cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
+    cleaned = re.sub(r" +([.,;!?።])", r"\1", cleaned)
+    return cleaned.strip(), cited_ids, dropped
+
+
+def _fit_passages_to_budget(
+    passages: list[dict[str, Any]],
+    *,
+    system_prompt: str,
+    effective_query: str,
+    max_input_tokens: int,
+) -> tuple[list[dict[str, Any]], int, int]:
+    """Select complete passages fitting within `max_input_tokens`, logging metadata only."""
+    base_tokens = estimate_tokens(system_prompt) + estimate_tokens(effective_query) + 90
+    selected: list[dict[str, Any]] = []
+    used_tokens = base_tokens
+    dropped = 0
+
+    for idx, p in enumerate(passages, start=1):
+        sid = str(p.get("source_id") or f"S{idx}")
+        block_text = f"[{sid}]\n{p.get('content', '')}"
+        blk_tokens = estimate_tokens(block_text) + 12
+        if selected and used_tokens + blk_tokens > max_input_tokens:
+            dropped += 1
+            continue
+        if not selected and used_tokens + blk_tokens > max_input_tokens:
+            avail_chars = max(200, int((max_input_tokens - base_tokens - 16) * 1.3))
+            trimmed = dict(p)
+            trimmed["content"] = str(p.get("content", ""))[:avail_chars].rstrip() + "…"
+            selected.append(trimmed)
+            used_tokens += estimate_tokens(f"[{sid}]\n{trimmed['content']}") + 12
+            continue
+        selected.append(p)
+        used_tokens += blk_tokens
+
+    logger.info(
+        "prompt_budget source_ids=%s est_input_tokens=%d budget_tokens=%d dropped=%d",
+        [str(p.get("source_id") or "") for p in selected],
+        used_tokens,
+        max_input_tokens,
+        dropped,
+    )
+    return selected, used_tokens, dropped
+
+
 def _build_context_prompt(
     query: str,
     passages: list[dict[str, Any]],
@@ -311,7 +422,7 @@ def _build_context_prompt(
 ) -> str:
     target_query = (effective_query or query).strip()
     blocks = [
-        f"[Source {idx} | {p['filename']}, Page {p['page_number']}]\n{p['content']}"
+        f"[{p.get('source_id') or f'S{idx}'}]\n{p['content']}"
         for idx, p in enumerate(passages, start=1)
     ]
     hint_section = ""
@@ -327,6 +438,7 @@ def _build_context_prompt(
             + hint_section
             + "\n\nመመሪያ: ከላይ ባሉት ጥቅሶች ውስጥ ያለውን እውነታ ብቻ በመጠቀም "
             "መልስህን በግልጽ፣ አጭር እና ትክክለኛ አማርኛ (ግዕዝ ፊደል) ብቻ ጻፍ። "
+            "ምንጭ ለመጥቀስ እንደ [S1] ወይም [S2] ያሉትን አጭር መለያዎች ብቻ ተጠቀም። "
             "በእንግሊዝኛ አትመልስ። ቃላትን አትድገም። ያልተጠቀሰ መረጃ አትፍጠር።\n\n"
             f"ጥያቄ: {target_query}\n\n"
             "መልስ (በአማርኛ ብቻ):"
@@ -342,7 +454,8 @@ def _build_context_prompt(
             + hint_section
             + "\n\nInstructions: Answer the question accurately in clear, structured English "
             "using ONLY the facts in the excerpts above. Quote exact Amharic company names, "
-            "headings, or numbers verbatim where helpful. Do not invent missing details.\n\n"
+            "headings, or numbers verbatim where helpful. Cite sources using ONLY [S1], [S2], etc. "
+            "Do not invent missing details or source IDs.\n\n"
             f"Question: {target_query}\n\n"
             "Clear English answer:"
         )
@@ -351,7 +464,8 @@ def _build_context_prompt(
         "Document Excerpts:\n\n"
         + "\n\n---\n\n".join(blocks)
         + hint_section
-        + f"\n\nQuestion: {target_query}\n\n"
+        + "\n\nCite sources using ONLY the short IDs above (e.g. [S1], [S2]).\n"
+        + f"\nQuestion: {target_query}\n\n"
         "Direct answer:"
     )
 
@@ -363,9 +477,8 @@ def _build_chat_request(
     *,
     stream: bool = False,
 ) -> tuple[str, dict[str, Any]]:
-    """Build the Ollama /api/chat URL and compact, speed-tuned request body."""
-    # Keep context compact so smaller local models stay fast and accurate.
-    context_passages = passages[: config.AI_MAX_CONTEXT_PASSAGES]
+    """Build the Ollama /api/chat URL and token-budgeted request body."""
+    numbered = attach_source_ids(passages[: config.AI_MAX_CONTEXT_PASSAGES])
     is_meta_am = _is_amharic_meta_request(query)
     amharic_output = _should_answer_in_amharic(query)
     system_prompt = SYSTEM_PROMPT_BILINGUAL if amharic_output else SYSTEM_PROMPT_ENGLISH
@@ -375,8 +488,17 @@ def _build_chat_request(
         _last_other_user_query(query.strip(), history) if is_meta_am else ""
     ) or query
 
-    # Keep only the most recent helpful turn so prior "not found" replies or
-    # English replies to an Amharic question never poison later turns.
+    has_ethiopic_context = contains_ethiopic(effective_query) or any(
+        contains_ethiopic(str(p.get("content", ""))) for p in numbered
+    )
+    if amharic_output:
+        num_predict = max(config.OLLAMA_NUM_PREDICT, 420)
+    elif has_ethiopic_context:
+        num_predict = max(config.OLLAMA_NUM_PREDICT, 360)
+    else:
+        num_predict = config.OLLAMA_NUM_PREDICT
+
+    history_tokens = 0
     if history and not is_meta_am:
         filtered: list[dict[str, str]] = []
         for turn in history:
@@ -384,18 +506,28 @@ def _build_chat_request(
             content = str(turn.get("content", "")).strip()
             if role in ("user", "assistant") and content:
                 if _is_unhelpful_reply(role, content):
-                    # Also drop the paired immediately preceding user message if present.
                     if filtered and filtered[-1]["role"] == "user":
                         filtered.pop()
                     continue
                 if amharic_output and role == "assistant" and not contains_ethiopic(content):
-                    # Don't let an earlier English reply pull the model back into English
-                    # (and drop its paired user turn so roles stay alternating).
                     if filtered and filtered[-1]["role"] == "user":
                         filtered.pop()
                     continue
                 filtered.append({"role": role, "content": content[:180]})
-        messages.extend(filtered[-2:])
+        recent = filtered[-2:]
+        history_tokens = sum(estimate_tokens(m["content"]) + 8 for m in recent)
+        messages.extend(recent)
+
+    max_input_tokens = max(
+        256,
+        config.OLLAMA_NUM_CTX - num_predict - history_tokens - 128,
+    )
+    context_passages, _est_tokens, _dropped = _fit_passages_to_budget(
+        numbered,
+        system_prompt=system_prompt,
+        effective_query=effective_query,
+        max_input_tokens=max_input_tokens,
+    )
 
     messages.append(
         {
@@ -411,15 +543,6 @@ def _build_chat_request(
 
     base_url = config.OLLAMA_BASE_URL.rstrip("/")
     endpoint = f"{base_url}/api/chat"
-    has_ethiopic_context = contains_ethiopic(effective_query) or any(
-        contains_ethiopic(str(p.get("content", ""))) for p in context_passages
-    )
-    if amharic_output:
-        num_predict = max(config.OLLAMA_NUM_PREDICT, 420)
-    elif has_ethiopic_context:
-        num_predict = max(config.OLLAMA_NUM_PREDICT, 360)
-    else:
-        num_predict = config.OLLAMA_NUM_PREDICT
     body: dict[str, Any] = {
         "model": config.OLLAMA_MODEL,
         "stream": stream,
@@ -433,22 +556,25 @@ def _build_chat_request(
             "num_predict": num_predict,
         },
     }
-    # Disable slow <think> traces on Qwen3 models so local RAG chat stays snappy.
     if "qwen3" in config.OLLAMA_MODEL.lower():
         body["think"] = False
     return endpoint, body
 
 
-def generate_answer(
+def generate_answer_with_meta(
     query: str,
     passages: list[dict[str, Any]],
     history: Optional[list[dict[str, str]]] = None,
-) -> str:
-    """Ask Ollama to write a short, cited answer from the retrieved PDF passages."""
+) -> tuple[str, dict[str, Any]]:
+    """Ask Ollama for an answer and return (answer_text, telemetry_meta)."""
     if not passages:
-        return NO_MATCH_ANSWER
+        return NO_MATCH_ANSWER, {
+            "prompt_eval_count": 0,
+            "eval_count": 0,
+            "done_reason": "stop",
+            "incomplete": False,
+        }
 
-    # Lazy import keeps keyword mode free of optional HTTP/AI imports.
     import httpx
 
     base_url = config.OLLAMA_BASE_URL.rstrip("/")
@@ -490,17 +616,42 @@ def generate_answer(
     answer = str(message.get("content") or payload.get("response") or "").strip()
     if not answer:
         raise OllamaError("Ollama returned an empty response.")
-    return answer
+
+    done_reason = str(payload.get("done_reason") or "stop")
+    usage = {
+        "prompt_eval_count": payload.get("prompt_eval_count"),
+        "eval_count": payload.get("eval_count"),
+        "done_reason": done_reason,
+        "incomplete": done_reason == "length",
+    }
+    return answer, usage
 
 
-def stream_answer(
+def generate_answer(
     query: str,
     passages: list[dict[str, Any]],
     history: Optional[list[dict[str, str]]] = None,
-) -> Iterator[str]:
-    """Yield answer tokens from Ollama /api/chat as soon as they are generated."""
+) -> str:
+    """Ask Ollama to write a short, cited answer from the retrieved PDF passages."""
+    answer, _usage = generate_answer_with_meta(query, passages, history=history)
+    return answer
+
+
+def stream_answer_events(
+    query: str,
+    passages: list[dict[str, Any]],
+    history: Optional[list[dict[str, str]]] = None,
+) -> Iterator[dict[str, Any]]:
+    """Yield {'type': 'token', 'text': ...} events and a final {'type': 'usage', ...}."""
     if not passages:
-        yield NO_MATCH_ANSWER
+        yield {"type": "token", "text": NO_MATCH_ANSWER}
+        yield {
+            "type": "usage",
+            "prompt_eval_count": 0,
+            "eval_count": 0,
+            "done_reason": "stop",
+            "incomplete": False,
+        }
         return
 
     import httpx
@@ -509,6 +660,13 @@ def stream_answer(
     model = config.OLLAMA_MODEL
     endpoint, body = _build_chat_request(query, passages, history=history, stream=True)
     emitted_any = False
+    saw_done = False
+    usage: dict[str, Any] = {
+        "prompt_eval_count": None,
+        "eval_count": None,
+        "done_reason": None,
+        "incomplete": False,
+    }
 
     try:
         with httpx.stream(
@@ -542,9 +700,17 @@ def stream_answer(
                 token = str(message.get("content") or chunk.get("response") or "")
                 if token:
                     emitted_any = True
-                    yield token
+                    yield {"type": "token", "text": token}
 
                 if chunk.get("done"):
+                    saw_done = True
+                    done_reason = str(chunk.get("done_reason") or "stop")
+                    usage = {
+                        "prompt_eval_count": chunk.get("prompt_eval_count"),
+                        "eval_count": chunk.get("eval_count"),
+                        "done_reason": done_reason,
+                        "incomplete": done_reason == "length",
+                    }
                     break
     except OllamaError:
         raise
@@ -561,6 +727,22 @@ def stream_answer(
 
     if not emitted_any:
         raise OllamaError("Ollama returned an empty response.")
+
+    if not saw_done:
+        usage["done_reason"] = "interrupted"
+        usage["incomplete"] = True
+    yield {"type": "usage", **usage}
+
+
+def stream_answer(
+    query: str,
+    passages: list[dict[str, Any]],
+    history: Optional[list[dict[str, str]]] = None,
+) -> Iterator[str]:
+    """Yield answer tokens from Ollama /api/chat as soon as they are generated."""
+    for event in stream_answer_events(query, passages, history=history):
+        if event["type"] == "token":
+            yield str(event["text"])
 
 
 def _best_excerpt_window(text: str, query: str, max_chars: int = 420) -> str:
@@ -644,9 +826,10 @@ def build_extractive_answer(
         if is_am
         else "**Most relevant excerpts from your documents:**"
     )
-    items: list[str] = []
-    for p in passages[:max_passages]:
-        cite = f"[{p['filename']}, Page {p['page_number']}]"
+    out_items: list[str] = []
+    for idx, p in enumerate(passages[:max_passages], start=1):
+        sid = p.get("source_id") or f"S{idx}"
+        cite = f"[{sid}]" if p.get("source_id") else f"[{p['filename']}, Page {p['page_number']}]"
         raw_snippet = str(p.get("snippet") or "")
         raw_content = str(p.get("content") or "")
         plain_snippet = re.sub(r"\[\[/?HL\]\]", "", raw_snippet).strip()
@@ -658,8 +841,8 @@ def build_extractive_answer(
         else:
             excerpt = _best_excerpt_window(raw_content, query, max_chars=max_chars)
         compact = " ".join(line.strip() for line in excerpt.splitlines() if line.strip())
-        items.append(f"- {cite} {compact}")
-    return header + "\n\n" + "\n\n".join(items)
+        out_items.append(f"- {cite} {compact}")
+    return header + "\n\n" + "\n\n".join(out_items)
 
 
 def answer_with_ollama(
@@ -670,8 +853,9 @@ def answer_with_ollama(
     scoped: bool = False,
     history: Optional[list[dict[str, str]]] = None,
 ) -> dict[str, Any]:
-    """Generate an AI answer over FTS passages while always returning source excerpts."""
-    if not passages:
+    """Generate an AI answer over retrieved passages while returning exact source metadata."""
+    numbered = attach_source_ids(passages)
+    if not numbered:
         return {
             "mode": "ai",
             "query": query,
@@ -680,11 +864,13 @@ def answer_with_ollama(
             "answer": build_no_match_message(query, scoped=scoped),
             "ai_error": None,
             "used_fallback_context": False,
+            "cited_chunk_ids": [],
+            "usage": None,
             "results": [],
         }
 
     # Instant, exact path for pure contact/identity queries (name, phone, email).
-    direct_answer = fact_extractor.try_direct_contact_answer(query, passages)
+    direct_answer = fact_extractor.try_direct_contact_answer(query, numbered)
     if direct_answer is not None:
         return {
             "mode": "ai",
@@ -694,36 +880,51 @@ def answer_with_ollama(
             "answer": direct_answer,
             "ai_error": None,
             "used_fallback_context": used_fallback_context,
-            "results": passages,
+            "cited_chunk_ids": [],
+            "usage": None,
+            "results": numbered,
         }
 
     # Option 3: Instant offline extractive mode (no LLM rewriting / zero hallucinations).
     if not config.ENABLE_LLM_ANSWERS:
+        answer = build_extractive_answer(query, numbered, scoped=scoped)
+        cleaned, cited_ids, _dropped = resolve_and_validate_citations(answer, numbered)
         return {
             "mode": "ai",
             "query": query,
             "model": None,
             "answer_source": "extractive",
-            "answer": build_extractive_answer(query, passages),
+            "answer": cleaned,
             "ai_error": None,
             "used_fallback_context": used_fallback_context,
-            "results": passages,
+            "cited_chunk_ids": cited_ids,
+            "usage": None,
+            "results": numbered,
         }
 
     try:
-        answer = generate_answer(query, passages, history=history)
+        raw_answer, usage = generate_answer_with_meta(query, numbered, history=history)
+        cleaned, cited_ids, dropped_ids = resolve_and_validate_citations(
+            raw_answer, numbered[: config.AI_MAX_CONTEXT_PASSAGES]
+        )
         return {
             "mode": "ai",
             "query": query,
             "model": config.OLLAMA_MODEL,
             "answer_source": "ollama",
-            "answer": answer,
-            "ai_error": None,
+            "answer": cleaned,
+            "ai_error": (
+                "Response was cut off at the output length limit."
+                if usage.get("incomplete")
+                else None
+            ),
             "used_fallback_context": used_fallback_context,
-            "results": passages,
+            "cited_chunk_ids": cited_ids,
+            "dropped_invalid_citations": dropped_ids,
+            "usage": usage,
+            "results": numbered,
         }
     except OllamaError as exc:
-        # Degrade gracefully: still return ranked highlighted PDF passages.
         return {
             "mode": "ai",
             "query": query,
@@ -732,8 +933,107 @@ def answer_with_ollama(
             "answer": None,
             "ai_error": str(exc),
             "used_fallback_context": used_fallback_context,
-            "results": passages,
+            "cited_chunk_ids": [],
+            "usage": None,
+            "results": numbered,
         }
+
+
+def summarize_document_staged(
+    filename: str,
+    chunks: list[dict[str, Any]],
+    *,
+    skipped_pages: Optional[list[int]] = None,
+    max_batch_chars: int = 2400,
+) -> dict[str, Any]:
+    """Summarize an entire document in ordered stages across beginning, middle, and end."""
+    numbered = attach_source_ids(chunks)
+    if not numbered:
+        return {
+            "filename": filename,
+            "summary": "No text chunks are available to summarize.",
+            "sections_covered": 0,
+            "pages_covered": [],
+            "skipped_pages": skipped_pages or [],
+            "sources": [],
+            "mode": "extractive",
+            "incomplete": False,
+        }
+
+    pages_covered = sorted({int(c["page_number"]) for c in numbered})
+    batches: list[list[dict[str, Any]]] = []
+    cur_batch: list[dict[str, Any]] = []
+    cur_len = 0
+    for c in numbered:
+        c_len = len(str(c.get("content", "")))
+        if cur_batch and cur_len + c_len > max_batch_chars:
+            batches.append(cur_batch)
+            cur_batch = []
+            cur_len = 0
+        cur_batch.append(c)
+        cur_len += c_len
+    if cur_batch:
+        batches.append(cur_batch)
+
+    if not config.is_ai_mode() or not config.ENABLE_LLM_ANSWERS:
+        selected: list[dict[str, Any]] = []
+        for batch in batches:
+            selected.append(batch[0])
+            if len(batch) > 2:
+                selected.append(batch[len(batch) // 2])
+        if numbered[-1]["source_id"] not in {s["source_id"] for s in selected}:
+            selected.append(numbered[-1])
+
+        lines = [f"**Section overview of {filename}** ({len(pages_covered)} indexed pages):"]
+        for item in selected[:12]:
+            preview = " ".join(str(item["content"]).split())[:220]
+            if len(str(item["content"])) > 220:
+                preview += "…"
+            lines.append(f"- [{item['source_id']}] (Page {item['page_number']}) {preview}")
+        if skipped_pages:
+            lines.append(
+                f"\n*Note: Page(s) {', '.join(str(p) for p in skipped_pages)} had no selectable text and were omitted.*"
+            )
+        return {
+            "filename": filename,
+            "summary": "\n\n".join(lines),
+            "sections_covered": len(batches),
+            "pages_covered": pages_covered,
+            "skipped_pages": skipped_pages or [],
+            "sources": numbered,
+            "mode": "extractive",
+            "incomplete": False,
+        }
+
+    stage_notes: list[str] = []
+    any_incomplete = False
+    for b_idx, batch in enumerate(batches, start=1):
+        prompt_q = (
+            f"Summarize the key facts, obligations, dates, and amounts in part {b_idx} "
+            f"of {len(batches)} of '{filename}' concisely in bullet points, keeping exact [S#] citations."
+        )
+        note, usage = generate_answer_with_meta(prompt_q, batch, history=None)
+        if usage.get("incomplete"):
+            any_incomplete = True
+        stage_notes.append(
+            f"Part {b_idx} (pages {batch[0]['page_number']}-{batch[-1]['page_number']}):\n{note}"
+        )
+
+    final_text = "\n\n".join(stage_notes)
+    if skipped_pages:
+        final_text += (
+            f"\n\n*Note: Page(s) {', '.join(str(p) for p in skipped_pages)} had no selectable text and were omitted.*"
+        )
+    return {
+        "filename": filename,
+        "summary": final_text,
+        "sections_covered": len(batches),
+        "pages_covered": pages_covered,
+        "skipped_pages": skipped_pages or [],
+        "sources": numbered,
+        "mode": "ai",
+        "incomplete": any_incomplete,
+    }
 
 
 def _apply_embedding_prefix(text: str, *, is_query: bool) -> str:

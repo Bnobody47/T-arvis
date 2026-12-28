@@ -21,6 +21,7 @@ frontend/out/
 .DS_Store
 Thumbs.db
 
-# Project-local PostgreSQL dev data
+# Project-local PostgreSQL dev data & uploaded originals
 .pgdata/
 pg.log
+backend/storage/

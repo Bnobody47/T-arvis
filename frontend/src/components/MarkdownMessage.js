@@ -2,30 +2,35 @@
 
 import React from "react";
 
-// Matches inline citations like [HR_Policy.pdf, Page 1] or [Workers.docx, Page 2]
+// Matches short immutable source IDs like [S1] or legacy [HR_Policy.pdf, Page 1]
 const INLINE_TOKEN_RE =
-  /(\[[^\[\]\n]+?,\s*Page\s+\d+\]|\*\*[^*\n]+\*\*|\*[^*\n]+\*|`[^`\n]+`)/g;
+  /(\[S\d+\]|\[[^\[\]\n]+?,\s*Page\s+\d+\]|\*\*[^*\n]+\*\*|\*[^*\n]+\*|`[^`\n]+`)/g;
 
+const SOURCE_ID_PARSE_RE = /^\[(S\d+)\]$/;
 const CITATION_PARSE_RE = /^\[(.+?),\s*Page\s+(\d+)\]$/i;
 const HEADING_RE = /^(#{1,3})\s+(.+)$/;
 const UL_ITEM_RE = /^\s*(?:[-*•])\s+(.+)$/;
 const OL_ITEM_RE = /^\s*\d+[.)]\s+(.+)$/;
 const TABLE_SEP_RE = /^\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)+\|?$/;
 
+function findSourceById(sourceId, sources) {
+  if (!Array.isArray(sources) || sources.length === 0) return null;
+  const exact = sources.find(
+    (s) => String(s.source_id || "").trim() === sourceId
+  );
+  if (exact) return exact;
+  return null;
+}
+
 function findMatchingSource(filename, pageNum, sources) {
   if (!Array.isArray(sources) || sources.length === 0) return null;
   const targetName = filename.trim().toLowerCase();
   const targetPage = Number(pageNum);
-  const exact = sources.find(
-    (s) =>
-      String(s.filename || "").trim().toLowerCase() === targetName &&
-      Number(s.page_number) === targetPage
-  );
-  if (exact) return exact;
+  // Exact filename + page match only (no fuzzy substring collision).
   return (
     sources.find(
       (s) =>
-        String(s.filename || "").toLowerCase().includes(targetName) &&
+        String(s.filename || "").trim().toLowerCase() === targetName &&
         Number(s.page_number) === targetPage
     ) || null
   );
@@ -45,13 +50,43 @@ function renderInline(text, sources, onCitationClick, keyPrefix) {
     }
 
     const token = match[0];
-    const citeMatch = token.match(CITATION_PARSE_RE);
-    if (citeMatch) {
+    const sidMatch = token.match(SOURCE_ID_PARSE_RE);
+    const citeMatch = !sidMatch ? token.match(CITATION_PARSE_RE) : null;
+    if (sidMatch) {
+      const sid = sidMatch[1];
+      const matched = findSourceById(sid, sources);
+      if (matched) {
+        const isDeleted = Boolean(matched.deleted);
+        const label = isDeleted
+          ? "Removed document"
+          : `${matched.filename} · p.${matched.page_number}`;
+        if (!isDeleted && onCitationClick) {
+          nodes.push(
+            <button
+              key={`${keyPrefix}-c-${tokenIdx++}`}
+              type="button"
+              className="inline-cite-pill"
+              title={`Jump to ${matched.filename}, Page ${matched.page_number}`}
+              onClick={() => onCitationClick(matched)}
+            >
+              {label}
+            </button>
+          );
+        } else {
+          nodes.push(
+            <span key={`${keyPrefix}-c-${tokenIdx++}`} className="inline-cite-pill is-static">
+              {label}
+            </span>
+          );
+        }
+      }
+      // Drop unsupported/unmatched [S99] tokens silently instead of rendering fake citations.
+    } else if (citeMatch) {
       const fname = citeMatch[1].trim();
       const page = Number(citeMatch[2]);
       const matched = findMatchingSource(fname, page, sources);
       const label = `${fname} · p.${page}`;
-      if (matched && onCitationClick) {
+      if (matched && !matched.deleted && onCitationClick) {
         nodes.push(
           <button
             key={`${keyPrefix}-c-${tokenIdx++}`}

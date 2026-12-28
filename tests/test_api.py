@@ -772,6 +772,7 @@ def test_fact_extractor_natural_answers_guards_and_history_filter() -> None:
             "የውሉ ዋና ዓላማ ምንድን ነው?",
             [
                 {
+                    "chunk_id": 77,
                     "filename": "Contract.pdf",
                     "page_number": 1,
                     "chunk_index": 0,
@@ -782,7 +783,8 @@ def test_fact_extractor_natural_answers_guards_and_history_filter() -> None:
         )
         assert ext_resp["answer_source"] == "extractive"
         assert ext_resp["model"] is None
-        assert "[Contract.pdf, Page 1]" in ext_resp["answer"]
+        assert "[S1]" in ext_resp["answer"]
+        assert ext_resp["cited_chunk_ids"] == [77]
         assert "የውሉዓላማ" in ext_resp["answer"]
         assert "ከሰነዶችዎ የተገኙ በጣም ተዛማጅ ክፍሎች" in ext_resp["answer"]
     finally:
@@ -1582,3 +1584,223 @@ def test_phase1_scope_lock_no_fallback_clauses_spacing_warnings_and_guards(
     monkeypatch.delenv("ALLOW_DB_RESET", raising=False)
     with pytest.raises(RuntimeError, match="Refusing to reset non-test database"):
         db.reset_database()
+
+
+def test_phase2_and_phase3_citations_privacy_auth_jobs_docx_and_summary(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import ocr_utils
+    from doc_utils import extract_and_chunk_docx_report
+
+    # Isolate durable originals inside pytest tmp_path
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(config, "ORIGINALS_DIR", tmp_path / "originals")
+
+    # 1. Phase 2: Short immutable [S#] citation validation strips fake IDs
+    passages = [
+        {"source_id": "S1", "chunk_id": 101, "filename": "A.pdf", "page_number": 1, "content": "Fact one."},
+        {"source_id": "S2", "chunk_id": 102, "filename": "A.pdf", "page_number": 1, "content": "Fact two."},
+    ]
+    cleaned, cited_cids, dropped = ai_service.resolve_and_validate_citations(
+        "Rent is indefinite [S1, S2] and deposit is zero [S99].", passages
+    )
+    assert "[S1]" in cleaned and "[S2]" in cleaned
+    assert "[S99]" not in cleaned
+    assert cited_cids == [101, 102]
+    assert dropped == ["S99"]
+
+    # 2. Phase 2: Prompt token budget drops excess passages cleanly
+    big_passages = [
+        {"source_id": f"S{i}", "chunk_id": i, "filename": "B.pdf", "page_number": i, "content": "word " * 300}
+        for i in range(1, 5)
+    ]
+    selected, est_tokens, dropped_count = ai_service._fit_passages_to_budget(
+        big_passages, system_prompt="Be concise.", effective_query="What?", max_input_tokens=600
+    )
+    assert len(selected) < 4
+    assert dropped_count >= 1
+    assert est_tokens > 0
+
+    # 3. Phase 2: Telemetry detects length truncation and interrupted streams
+    class _FakeTruncResp:
+        status_code = 200
+        def raise_for_status(self): pass
+        def json(self):
+            return {
+                "message": {"content": "Partial answer"},
+                "done_reason": "length",
+                "prompt_eval_count": 120,
+                "eval_count": 220,
+            }
+
+    monkeypatch.setattr(httpx, "post", lambda *_a, **_kw: _FakeTruncResp())
+    ans, usage = ai_service.generate_answer_with_meta("q", passages)
+    assert ans == "Partial answer"
+    assert usage["done_reason"] == "length"
+    assert usage["incomplete"] is True
+
+    class _FakeInterruptedStream:
+        status_code = 200
+        def __enter__(self): return self
+        def __exit__(self, *_a): return False
+        def iter_lines(self):
+            yield json.dumps({"message": {"content": "Cut off..."}, "done": False})
+
+    monkeypatch.setattr(httpx, "stream", lambda *_a, **_kw: _FakeInterruptedStream())
+    events = list(ai_service.stream_answer_events("q", passages))
+    assert events[-1]["type"] == "usage"
+    assert events[-1]["incomplete"] is True
+    assert events[-1]["done_reason"] == "interrupted"
+
+    # 4. Phase 3: Privacy — messages.sources never stores full text; deleted doc returns empty text
+    secret_bytes = _build_pdf_bytes(["TOP SECRET PROJECT OMEGA budget is 999 million."])
+    up = client.post(
+        "/upload",
+        files={"file": ("Secret_Omega.pdf", io.BytesIO(secret_bytes), "application/pdf")},
+    )
+    assert up.status_code == 201
+    secret_doc_id = up.json()["document"]["id"]
+
+    # Durable original download matches exact uploaded bytes
+    dl = client.get(f"/documents/{secret_doc_id}/original")
+    assert dl.status_code == 200
+    assert dl.content == secret_bytes
+
+    # Rollback-safe reprocess works without hitting 409 duplicate error
+    rp = client.post(f"/documents/{secret_doc_id}/reprocess")
+    assert rp.status_code == 200
+    assert rp.json()["document"]["id"] == secret_doc_id
+
+    # Staged whole-document summary covers indexed pages
+    sm = client.post(f"/documents/{secret_doc_id}/summarize")
+    assert sm.status_code == 200
+    assert sm.json()["pages_covered"] == [1]
+    assert "Secret_Omega.pdf" in sm.json()["summary"]
+
+    conv_id = client.post("/conversations", json={"title": "Privacy test"}).json()["conversation"]["id"]
+    sr = client.post(
+        "/chat/stream",
+        json={"query": "omega budget", "use_ai": False, "conversation_id": conv_id},
+    )
+    assert sr.status_code == 200
+
+    # Raw DB messages.sources must NOT store full document content
+    with db.get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT sources FROM messages WHERE conversation_id = %s AND role = 'assistant';",
+                (conv_id,),
+            )
+            raw_sources = cur.fetchone()["sources"]
+    assert raw_sources and "content" not in raw_sources[0]
+
+    # After deleting document, reloading chat returns deleted=True and empty content
+    assert client.delete(f"/documents/{secret_doc_id}").status_code == 200
+    reloaded = client.get(f"/conversations/{conv_id}").json()
+    src_after = reloaded["messages"][-1]["sources"][0]
+    assert src_after["deleted"] is True
+    assert src_after["content"] == ""
+
+    # 5. Phase 3: DOCX numbering.xml preserves ordered numbers & flags estimated pages
+    numbering_xml = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+      <w:abstractNum w:abstractNumId="1">
+        <w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/></w:lvl>
+      </w:abstractNum>
+      <w:num w:numId="5"><w:abstractNumId w:val="1"/></w:num>
+    </w:numbering>"""
+    doc_xml = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+      <w:body>
+        <w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Safety Rules</w:t></w:r></w:p>
+        <w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="5"/></w:numPr></w:pPr><w:r><w:t>Wear helmets.</w:t></w:r></w:p>
+        <w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="5"/></w:numPr></w:pPr><w:r><w:t>Wear boots.</w:t></w:r></w:p>
+      </w:body>
+    </w:document>"""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("[Content_Types].xml", "<Types/>")
+        zf.writestr("word/numbering.xml", numbering_xml)
+        zf.writestr("word/document.xml", doc_xml)
+    _pc, d_chunks, d_report = extract_and_chunk_docx_report(buf.getvalue())
+    joined = "\n".join(str(c["content"]) for c in d_chunks)
+    assert "1. Wear helmets." in joined
+    assert "2. Wear boots." in joined
+    assert d_report["page_source"] == "estimated"
+
+    # 6. Phase 3: Optional OCR status check never crashes without Tesseract
+    ocr_info = ocr_utils.get_ocr_status()
+    assert "available" in ocr_info and "enabled" in ocr_info
+
+    # 7. Phase 3: Async background indexing job queue
+    monkeypatch.setattr(config, "SEARCH_MODE", "ai")
+    monkeypatch.setattr(config, "ENABLE_HYBRID_SEARCH", True)
+    monkeypatch.setattr(config, "ENABLE_VECTOR_SEARCH", False)
+    monkeypatch.setattr(config, "EMBEDDING_MODEL", "job-embed")
+    monkeypatch.setattr(config, "EMBEDDING_DIM", 4)
+    monkeypatch.setattr(
+        ai_service,
+        "generate_embeddings",
+        lambda texts, **_kw: [[1.0, 0.0, 0.0, 0.0] for _ in texts],
+    )
+    up_job = client.post(
+        "/upload?async_index=true",
+        files={"file": ("Job_Doc.pdf", io.BytesIO(_build_pdf_bytes(["Background indexed text."])), "application/pdf")},
+    )
+    assert up_job.status_code == 201
+    job_id = up_job.json()["job"]["id"]
+    import time
+    for _ in range(30):
+        j_resp = client.get(f"/jobs/{job_id}").json()["job"]
+        if j_resp["status"] in ("completed", "failed", "partial"):
+            break
+        time.sleep(0.05)
+    assert j_resp["status"] == "completed"
+    assert j_resp["embedded_chunks"] == 1
+
+    # 8. Phase 3: Multi-user auth & workspace isolation
+    monkeypatch.setattr(config, "AUTH_ENABLED", True)
+    assert client.get("/documents").status_code == 401
+
+    r_admin = client.post(
+        "/auth/register",
+        json={"username": "alice", "password": "password123", "workspace": "alpha"},
+    )
+    assert r_admin.status_code == 201
+    alice_tok = client.post(
+        "/auth/login", json={"username": "alice", "password": "password123"}
+    ).json()["token"]
+    alice_hdr = {"Authorization": f"Bearer {alice_tok}"}
+
+    r_bob = client.post(
+        "/auth/register",
+        json={"username": "bob", "password": "password123", "workspace": "beta", "role": "member"},
+        headers=alice_hdr,
+    )
+    assert r_bob.status_code == 201
+    bob_tok = client.post(
+        "/auth/login", json={"username": "bob", "password": "password123"}
+    ).json()["token"]
+    bob_hdr = {"Authorization": f"Bearer {bob_tok}"}
+
+    up_a = client.post(
+        "/upload",
+        headers=alice_hdr,
+        files={"file": ("Alpha_Only.pdf", io.BytesIO(_build_pdf_bytes(["Confidential alpha formula 777."])), "application/pdf")},
+    )
+    assert up_a.status_code == 201
+    alpha_id = up_a.json()["document"]["id"]
+
+    # Bob (workspace beta) cannot list, search, download, or delete Alice's (alpha) doc
+    assert client.get("/documents", headers=bob_hdr).json()["documents"] == []
+    bob_search = client.post(
+        "/search",
+        headers=bob_hdr,
+        json={"query": "confidential alpha formula", "use_ai": False},
+    )
+    assert bob_search.json()["results"] == []
+    assert client.get(f"/documents/{alpha_id}/original", headers=bob_hdr).status_code == 404
+    assert client.delete(f"/documents/{alpha_id}", headers=bob_hdr).status_code == 404
+
+    # Alice sees her own doc
+    assert len(client.get("/documents", headers=alice_hdr).json()["documents"]) == 1

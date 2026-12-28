@@ -67,7 +67,17 @@ _W_CR = f"{_W}cr"
 _W_TYPE = f"{_W}type"
 _W_LAST_PAGE_BREAK = f"{_W}lastRenderedPageBreak"
 _W_NUMPR = f"{_W}numPr"
+_W_NUMID = f"{_W}numId"
+_W_ILVL = f"{_W}ilvl"
+_W_VAL = f"{_W}val"
 _W_PPR = f"{_W}pPr"
+_W_PSTYLE = f"{_W}pStyle"
+_W_ABSTRACT_NUM = f"{_W}abstractNum"
+_W_ABSTRACT_NUM_ID = f"{_W}abstractNumId"
+_W_NUM = f"{_W}num"
+_W_LVL = f"{_W}lvl"
+_W_NUMFMT = f"{_W}numFmt"
+_W_START = f"{_W}start"
 
 _SAFE_DOC_FILENAME_STOP_WORDS: Final[frozenset[str]] = frozenset(
     {
@@ -176,14 +186,84 @@ def validate_document_bytes(
     return safe_name, file_type
 
 
-def _extract_paragraph_segments(p_elem: ET.Element) -> list[tuple[str, str]]:
+def _parse_numbering_formats(zf: zipfile.ZipFile) -> dict[tuple[str, str], tuple[str, int]]:
+    """Map (numId, ilvl) -> (numFmt, start) from word/numbering.xml if present."""
+    if "word/numbering.xml" not in zf.namelist():
+        return {}
+    try:
+        root = ET.fromstring(zf.read("word/numbering.xml"))
+    except Exception:
+        return {}
+
+    abstract_lvls: dict[str, dict[str, tuple[str, int]]] = {}
+    for abs_num in root.findall(_W_ABSTRACT_NUM):
+        abs_id = abs_num.attrib.get(_W_ABSTRACT_NUM_ID, "")
+        if not abs_id:
+            continue
+        lvl_map: dict[str, tuple[str, int]] = {}
+        for lvl in abs_num.findall(_W_LVL):
+            ilvl = lvl.attrib.get(_W_ILVL, "0")
+            fmt_el = lvl.find(_W_NUMFMT)
+            fmt = fmt_el.attrib.get(_W_VAL, "bullet") if fmt_el is not None else "bullet"
+            start_el = lvl.find(_W_START)
+            try:
+                start = int(start_el.attrib.get(_W_VAL, "1")) if start_el is not None else 1
+            except ValueError:
+                start = 1
+            lvl_map[ilvl] = (fmt, start)
+        abstract_lvls[abs_id] = lvl_map
+
+    result: dict[tuple[str, str], tuple[str, int]] = {}
+    for num in root.findall(_W_NUM):
+        num_id = num.attrib.get(_W_NUMID, "")
+        abs_ref = num.find(_W_ABSTRACT_NUM_ID)
+        abs_id = abs_ref.attrib.get(_W_VAL, "") if abs_ref is not None else ""
+        if num_id and abs_id in abstract_lvls:
+            for ilvl, spec in abstract_lvls[abs_id].items():
+                result[(num_id, ilvl)] = spec
+    return result
+
+
+def _get_heading_level(p_elem: ET.Element) -> int | None:
+    """Detect Word heading styles like Heading1..Heading6."""
+    p_pr = p_elem.find(_W_PPR)
+    if p_pr is None:
+        return None
+    style_el = p_pr.find(_W_PSTYLE)
+    if style_el is None:
+        return None
+    val = style_el.attrib.get(_W_VAL, "")
+    match = re.fullmatch(r"Heading\s*([1-6])", val, re.IGNORECASE)
+    if match:
+        return int(match.group(1))
+    return None
+
+
+def _extract_paragraph_segments(
+    p_elem: ET.Element,
+    num_formats: dict[tuple[str, str], tuple[str, int]] | None = None,
+    counters: dict[tuple[str, str], int] | None = None,
+) -> list[tuple[str, str]]:
     """Extract ordered ('text', str) and ('page_break', '') segments from a <w:p>."""
     segments: list[tuple[str, str]] = []
     buf: list[str] = []
 
     p_pr = p_elem.find(_W_PPR)
-    if p_pr is not None and p_pr.find(_W_NUMPR) is not None:
-        buf.append("• ")
+    num_pr = p_pr.find(_W_NUMPR) if p_pr is not None else None
+    if num_pr is not None:
+        num_id_el = num_pr.find(_W_NUMID)
+        ilvl_el = num_pr.find(_W_ILVL)
+        num_id = num_id_el.attrib.get(_W_VAL, "") if num_id_el is not None else ""
+        ilvl = ilvl_el.attrib.get(_W_VAL, "0") if ilvl_el is not None else "0"
+        spec = (num_formats or {}).get((num_id, ilvl))
+        if spec and spec[0].lower() in ("decimal", "lowerletter", "upperletter", "lowerroman", "upperroman"):
+            c_key = (num_id, ilvl)
+            c_map = counters if counters is not None else {}
+            next_val = c_map.get(c_key, spec[1] - 1) + 1
+            c_map[c_key] = next_val
+            buf.append(f"{next_val}. ")
+        else:
+            buf.append("• ")
 
     def _flush_buf() -> None:
         if buf:
@@ -252,12 +332,12 @@ def _paginate_logical_blocks(blocks: list[str], target_chars: int = LOGICAL_PAGE
     return pages
 
 
-def extract_and_chunk_docx(
+def extract_and_chunk_docx_report(
     file_bytes: bytes,
     chunk_size: int = CHUNK_SIZE,
     chunk_overlap: int = CHUNK_OVERLAP,
-) -> tuple[int, list[dict[str, int | str]]]:
-    """Extract paragraphs and tables from a .docx archive in exact reading order."""
+) -> tuple[int, list[dict[str, int | str]], dict[str, Any]]:
+    """Extract paragraphs, headings, real list numbering, and tables from a .docx archive."""
     try:
         zf = zipfile.ZipFile(io.BytesIO(file_bytes))
     except Exception as exc:
@@ -276,6 +356,7 @@ def extract_and_chunk_docx(
                 "Invalid .docx file: missing word/document.xml inside archive."
             )
 
+        num_formats = _parse_numbering_formats(zf)
         try:
             xml_bytes = zf.read("word/document.xml")
             root = ET.fromstring(xml_bytes)
@@ -288,6 +369,8 @@ def extract_and_chunk_docx(
 
     pages_blocks: list[list[str]] = [[]]
     saw_page_break = False
+    num_counters: dict[tuple[str, str], int] = {}
+    heading_path: list[str] = []
 
     def _push_block(block_text: str) -> None:
         cleaned = block_text.strip()
@@ -302,7 +385,8 @@ def extract_and_chunk_docx(
 
     for child in list(body):
         if child.tag == _W_P:
-            segments = _extract_paragraph_segments(child)
+            h_level = _get_heading_level(child)
+            segments = _extract_paragraph_segments(child, num_formats=num_formats, counters=num_counters)
             pending: list[str] = []
             for kind, val in segments:
                 if kind == "page_break":
@@ -313,7 +397,13 @@ def extract_and_chunk_docx(
                 else:
                     pending.append(val)
             if pending:
-                _push_block("".join(pending))
+                text_val = "".join(pending).strip()
+                if h_level is not None and text_val:
+                    heading_path = heading_path[: max(0, h_level - 1)]
+                    heading_path.append(text_val)
+                    _push_block(text_val)
+                elif text_val:
+                    _push_block(text_val)
         elif child.tag == _W_TBL:
             tbl_text = _extract_table_text(child)
             if tbl_text:
@@ -327,6 +417,11 @@ def extract_and_chunk_docx(
 
     page_count = max(1, len(raw_pages)) if raw_pages else 0
     chunks: list[dict[str, int | str]] = []
+    warnings: list[str] = []
+    if not saw_page_break and page_count > 1:
+        warnings.append(
+            "This Word document has no explicit page breaks; page numbers are estimated sections."
+        )
 
     for page_number, raw_page in enumerate(raw_pages, start=1):
         normalized = normalize_page_text(raw_page)
@@ -346,6 +441,27 @@ def extract_and_chunk_docx(
     if not chunks:
         raise EmptyDocumentTextError()
 
+    report: dict[str, Any] = {
+        "skipped_pages": [],
+        "low_quality_pages": [],
+        "corrupted_pages": [],
+        "pdfplumber_pages": [],
+        "structured_clauses": False,
+        "page_source": "explicit" if saw_page_break else "estimated",
+        "warnings": warnings,
+    }
+    return page_count, chunks, report
+
+
+def extract_and_chunk_docx(
+    file_bytes: bytes,
+    chunk_size: int = CHUNK_SIZE,
+    chunk_overlap: int = CHUNK_OVERLAP,
+) -> tuple[int, list[dict[str, int | str]]]:
+    """Extract paragraphs and tables from a .docx archive in exact reading order."""
+    page_count, chunks, _report = extract_and_chunk_docx_report(
+        file_bytes, chunk_size=chunk_size, chunk_overlap=chunk_overlap
+    )
     return page_count, chunks
 
 
@@ -467,10 +583,9 @@ def extract_and_chunk_document_report(
         "warnings": [],
     }
     if kind == "docx":
-        pc, ch = extract_and_chunk_docx(
+        return extract_and_chunk_docx_report(
             file_bytes, chunk_size=chunk_size, chunk_overlap=chunk_overlap
         )
-        return pc, ch, empty_report
     if kind == "doc":
         pc, ch = extract_and_chunk_doc(
             file_bytes, chunk_size=chunk_size, chunk_overlap=chunk_overlap

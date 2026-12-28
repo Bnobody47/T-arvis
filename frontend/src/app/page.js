@@ -425,6 +425,11 @@ export default function HomePage() {
             if (data?.embedding_warning) {
               lastWarning = data.embedding_warning;
             }
+            if (Array.isArray(data?.warnings) && data.warnings.length > 0) {
+              lastWarning = lastWarning
+                ? `${lastWarning} ${data.warnings.join(" ")}`
+                : data.warnings.join(" ");
+            }
           } catch {
             errors.push(`${file.name}: could not reach server.`);
             setBackendStatus("offline");
@@ -774,11 +779,22 @@ export default function HomePage() {
             metaMode = event.mode || metaMode;
             const sources = Array.isArray(event.results) ? event.results : [];
             metaSourcesCount = sources.length;
+            const rawWarn = event.retrieval_warning || "";
+            let friendlyWarning = "";
+            if (rawWarn === "embeddings_missing") {
+              friendlyWarning = "Documents are not fully indexed yet — showing direct word matches.";
+            } else if (rawWarn.startsWith("partial_embeddings")) {
+              friendlyWarning = "Some documents are still being indexed — showing available matches.";
+            } else if (rawWarn === "embedding_unavailable") {
+              friendlyWarning = "Semantic search is temporarily offline — showing direct word matches.";
+            }
 
             updateAssistant((msg) => ({
               ...msg,
               mode: metaMode,
               sources,
+              scopedFilename: event.scoped_filename || "",
+              retrievalWarning: friendlyWarning,
               content:
                 metaMode === "keyword"
                   ? sources.length > 0
@@ -820,6 +836,11 @@ export default function HomePage() {
                 return next;
               });
             }
+          } else if (event.type === "done" && event.usage?.incomplete) {
+            updateAssistant((msg) => ({
+              ...msg,
+              incomplete: true,
+            }));
           }
         };
 
@@ -1460,9 +1481,29 @@ export default function HomePage() {
                         </div>
                       </div>
 
+                      {msg.scopedFilename && (
+                        <div className="source-chips-inline" style={{ marginBottom: 6 }}>
+                          <span className="source-mini-chip">
+                            Searched in: {msg.scopedFilename}
+                          </span>
+                        </div>
+                      )}
+
+                      {msg.retrievalWarning && (
+                        <div className="banner banner-warning" role="status">
+                          <span>{msg.retrievalWarning}</span>
+                        </div>
+                      )}
+
                       {msg.aiError && (
                         <div className="banner banner-warning" role="status">
                           <span>{msg.aiError}</span>
+                        </div>
+                      )}
+
+                      {msg.incomplete && !msg.aiError && (
+                        <div className="banner banner-warning" role="status">
+                          <span>This response may be incomplete. Try asking for one section at a time.</span>
                         </div>
                       )}
 
@@ -1552,10 +1593,12 @@ export default function HomePage() {
                                       </div>
                                     </header>
                                     <p className="source-passage">
-                                      {renderHighlightedText(
-                                        textToShow,
-                                        src.content
-                                      )}
+                                      {src.deleted
+                                        ? "This document has been removed."
+                                        : renderHighlightedText(
+                                            textToShow,
+                                            src.content
+                                          )}
                                     </p>
                                     {canExpand && (
                                       <div className="result-card-footer">

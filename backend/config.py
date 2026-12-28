@@ -138,7 +138,26 @@ def _parse_amharic_answer_mode(raw: str | None) -> str:
 AMHARIC_ANSWER_MODE: str = _parse_amharic_answer_mode(os.getenv("AMHARIC_ANSWER_MODE"))
 EMBEDDING_MODEL: str = (os.getenv("EMBEDDING_MODEL") or "nomic-embed-text").strip()
 EMBEDDING_DIM: int = _parse_positive_int("EMBEDDING_DIM", 768)
+# Reserved for future OpenAI options
+# OPENAI_API_KEY=
 OPENAI_API_KEY: str | None = os.getenv("OPENAI_API_KEY") or None
+
+# Storage for durable original files (gitignored) & extraction versioning
+DATA_DIR: Path = Path(
+    (os.getenv("DATA_DIR") or str(BACKEND_DIR / "storage")).strip()
+)
+ORIGINALS_DIR: Path = DATA_DIR / "originals"
+PDF_EXTRACTION_VERSION: Final[str] = "pdfplumber-v1"
+DOCX_EXTRACTION_VERSION: Final[str] = "docx-v2"
+
+# Optional multi-user authentication & workspace isolation (false for single-user local dev)
+AUTH_ENABLED: bool = _parse_bool("AUTH_ENABLED", default=False)
+AUTH_SESSION_TTL_HOURS: int = _parse_positive_int("AUTH_SESSION_TTL_HOURS", 168)
+DEFAULT_WORKSPACE: str = (os.getenv("DEFAULT_WORKSPACE") or "default").strip() or "default"
+
+# Optional local Tesseract OCR hook (requires Tesseract + amh/eng traineddata installed)
+ENABLE_OCR: bool = _parse_bool("ENABLE_OCR", default=False)
+OCR_LANG: str = (os.getenv("OCR_LANG") or "amh+eng").strip()
 
 
 def is_ai_mode() -> bool:

@@ -12,8 +12,11 @@ from __future__ import annotations
 
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
+import hashlib
+import hmac
 import os
 import re
+import secrets
 import threading
 from typing import Any, Optional
 from urllib.parse import urlparse
@@ -219,6 +222,42 @@ def init_db() -> None:
                 )
                 cur.execute(
                     """
+                    ALTER TABLE documents
+                    ADD COLUMN IF NOT EXISTS workspace TEXT NOT NULL DEFAULT 'default';
+                    """
+                )
+                cur.execute(
+                    """
+                    ALTER TABLE documents
+                    ADD COLUMN IF NOT EXISTS owner_user_id INTEGER NULL;
+                    """
+                )
+                cur.execute(
+                    """
+                    ALTER TABLE documents
+                    ADD COLUMN IF NOT EXISTS original_path TEXT NULL;
+                    """
+                )
+                cur.execute(
+                    """
+                    ALTER TABLE documents
+                    ADD COLUMN IF NOT EXISTS extraction_version TEXT NULL;
+                    """
+                )
+                cur.execute(
+                    """
+                    ALTER TABLE documents
+                    ADD COLUMN IF NOT EXISTS index_status TEXT NOT NULL DEFAULT 'ready';
+                    """
+                )
+                cur.execute(
+                    """
+                    ALTER TABLE documents
+                    ADD COLUMN IF NOT EXISTS extraction_warnings JSONB NULL;
+                    """
+                )
+                cur.execute(
+                    """
                     CREATE TABLE IF NOT EXISTS chunks (
                         id SERIAL PRIMARY KEY,
                         document_id INTEGER NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
@@ -372,6 +411,69 @@ def init_db() -> None:
                     ON messages (conversation_id, id);
                     """
                 )
+                cur.execute(
+                    """
+                    ALTER TABLE conversations
+                    ADD COLUMN IF NOT EXISTS workspace TEXT NOT NULL DEFAULT 'default';
+                    """
+                )
+                cur.execute(
+                    """
+                    ALTER TABLE conversations
+                    ADD COLUMN IF NOT EXISTS owner_user_id INTEGER NULL;
+                    """
+                )
+                cur.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS users (
+                        id SERIAL PRIMARY KEY,
+                        username TEXT NOT NULL UNIQUE,
+                        password_hash TEXT NOT NULL,
+                        role TEXT NOT NULL DEFAULT 'member' CHECK (role IN ('admin', 'member')),
+                        workspace TEXT NOT NULL DEFAULT 'default',
+                        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                    );
+                    """
+                )
+                cur.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS sessions (
+                        token_hash TEXT PRIMARY KEY,
+                        user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                        expires_at TIMESTAMPTZ NOT NULL,
+                        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                    );
+                    """
+                )
+                cur.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS indexing_jobs (
+                        id SERIAL PRIMARY KEY,
+                        document_id INTEGER NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+                        workspace TEXT NOT NULL DEFAULT 'default',
+                        status TEXT NOT NULL DEFAULT 'pending'
+                            CHECK (status IN ('pending', 'running', 'completed', 'partial', 'failed')),
+                        total_chunks INTEGER NOT NULL DEFAULT 0,
+                        embedded_chunks INTEGER NOT NULL DEFAULT 0,
+                        attempts INTEGER NOT NULL DEFAULT 0,
+                        error_message TEXT NULL,
+                        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                    );
+                    """
+                )
+                cur.execute(
+                    """
+                    CREATE INDEX IF NOT EXISTS idx_indexing_jobs_doc
+                    ON indexing_jobs (document_id, id DESC);
+                    """
+                )
+                cur.execute(
+                    """
+                    CREATE INDEX IF NOT EXISTS idx_documents_workspace
+                    ON documents (workspace, created_at DESC);
+                    """
+                )
             if config.is_vector_search_enabled():
                 init_ai_schema(conn)
 
@@ -395,6 +497,9 @@ def reset_database(*, force: bool = False) -> None:
     with get_connection() as conn:
         with conn.transaction():
             with conn.cursor() as cur:
+                cur.execute("DROP TABLE IF EXISTS indexing_jobs CASCADE;")
+                cur.execute("DROP TABLE IF EXISTS sessions CASCADE;")
+                cur.execute("DROP TABLE IF EXISTS users CASCADE;")
                 cur.execute("DROP TABLE IF EXISTS messages CASCADE;")
                 cur.execute("DROP TABLE IF EXISTS conversations CASCADE;")
                 cur.execute("DROP TABLE IF EXISTS chunk_embeddings_local CASCADE;")
@@ -405,19 +510,57 @@ def reset_database(*, force: bool = False) -> None:
     init_db()
 
 
-def document_exists_by_hash(file_hash: str) -> bool:
+def document_exists_by_hash(file_hash: str, workspace: Optional[str] = None) -> bool:
     """Return True if a document with the given SHA-256 hex digest is stored."""
     with get_connection() as conn:
         with conn.cursor() as cur:
             cur.execute(
-                "SELECT 1 FROM documents WHERE file_hash = %(file_hash)s LIMIT 1;",
-                {"file_hash": file_hash},
+                """
+                SELECT 1 FROM documents
+                WHERE file_hash = %(file_hash)s
+                  AND (%(workspace)s::text IS NULL OR workspace = %(workspace)s::text)
+                LIMIT 1;
+                """,
+                {"file_hash": file_hash, "workspace": workspace},
             )
             return cur.fetchone() is not None
 
 
-def list_documents() -> list[dict[str, Any]]:
-    """Return uploaded documents ordered newest first with chunk counts."""
+def get_document(document_id: int, workspace: Optional[str] = None) -> Optional[dict[str, Any]]:
+    """Return a single document record (scoped by workspace if supplied)."""
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT
+                    d.id,
+                    d.filename,
+                    d.file_type,
+                    d.file_hash,
+                    d.file_size,
+                    d.page_count,
+                    d.workspace,
+                    d.owner_user_id,
+                    d.original_path,
+                    d.extraction_version,
+                    d.index_status,
+                    d.extraction_warnings,
+                    d.created_at,
+                    COUNT(c.id)::integer AS chunk_count
+                FROM documents d
+                LEFT JOIN chunks c ON c.document_id = d.id
+                WHERE d.id = %(document_id)s::integer
+                  AND (%(workspace)s::text IS NULL OR d.workspace = %(workspace)s::text)
+                GROUP BY d.id;
+                """,
+                {"document_id": int(document_id), "workspace": workspace},
+            )
+            row = cur.fetchone()
+            return dict(row) if row else None
+
+
+def list_documents(workspace: Optional[str] = None) -> list[dict[str, Any]]:
+    """Return uploaded documents ordered newest first with chunk counts & status."""
     with get_connection() as conn:
         with conn.cursor() as cur:
             cur.execute(
@@ -428,13 +571,19 @@ def list_documents() -> list[dict[str, Any]]:
                     d.file_type,
                     d.page_count,
                     d.file_size,
+                    d.workspace,
+                    d.extraction_version,
+                    d.index_status,
+                    d.extraction_warnings,
                     d.created_at,
                     COUNT(c.id)::integer AS chunk_count
                 FROM documents d
                 LEFT JOIN chunks c ON c.document_id = d.id
+                WHERE (%(workspace)s::text IS NULL OR d.workspace = %(workspace)s::text)
                 GROUP BY d.id
                 ORDER BY d.created_at DESC, d.id DESC;
-                """
+                """,
+                {"workspace": workspace},
             )
             rows = cur.fetchall()
             return [dict(row) for row in rows]
@@ -449,17 +598,36 @@ def save_document_with_chunks(
     embeddings: Optional[Sequence[Sequence[float]]] = None,
     file_type: str = "pdf",
     embedding_model: Optional[str] = None,
+    workspace: str = "default",
+    owner_user_id: Optional[int] = None,
+    original_path: Optional[str] = None,
+    extraction_version: Optional[str] = None,
+    index_status: str = "ready",
+    extraction_warnings: Optional[list[str]] = None,
 ) -> dict[str, Any]:
     """Atomically insert a document, its chunks, and optional local/pgvector embeddings."""
+    from psycopg.types.json import Jsonb
+
     try:
         with get_connection() as conn:
             with conn.transaction():
                 with conn.cursor() as cur:
                     cur.execute(
                         """
-                        INSERT INTO documents (filename, file_type, file_hash, file_size, page_count)
-                        VALUES (%(filename)s, %(file_type)s, %(file_hash)s, %(file_size)s, %(page_count)s)
-                        RETURNING id, filename, file_type, file_hash, file_size, page_count, created_at;
+                        INSERT INTO documents (
+                            filename, file_type, file_hash, file_size, page_count,
+                            workspace, owner_user_id, original_path, extraction_version,
+                            index_status, extraction_warnings
+                        )
+                        VALUES (
+                            %(filename)s, %(file_type)s, %(file_hash)s, %(file_size)s, %(page_count)s,
+                            %(workspace)s, %(owner_user_id)s, %(original_path)s, %(extraction_version)s,
+                            %(index_status)s, %(extraction_warnings)s
+                        )
+                        RETURNING
+                            id, filename, file_type, file_hash, file_size, page_count,
+                            workspace, owner_user_id, original_path, extraction_version,
+                            index_status, extraction_warnings, created_at;
                         """,
                         {
                             "filename": filename,
@@ -467,6 +635,14 @@ def save_document_with_chunks(
                             "file_hash": file_hash,
                             "file_size": file_size,
                             "page_count": page_count,
+                            "workspace": workspace or config.DEFAULT_WORKSPACE,
+                            "owner_user_id": owner_user_id,
+                            "original_path": original_path,
+                            "extraction_version": extraction_version,
+                            "index_status": index_status,
+                            "extraction_warnings": (
+                                Jsonb(extraction_warnings) if extraction_warnings else None
+                            ),
                         },
                     )
                     doc_row = cur.fetchone()
@@ -569,19 +745,213 @@ def save_document_with_chunks(
         raise DuplicateDocumentError("This document has already been uploaded.") from exc
 
 
-def delete_document(document_id: int) -> bool:
+def update_document_metadata(
+    document_id: int,
+    *,
+    original_path: Optional[str] = None,
+    index_status: Optional[str] = None,
+    extraction_version: Optional[str] = None,
+    extraction_warnings: Optional[list[str]] = None,
+) -> None:
+    """Update mutable document metadata fields (original path, indexing status, warnings)."""
+    from psycopg.types.json import Jsonb
+
+    sets: list[str] = []
+    params: dict[str, Any] = {"document_id": int(document_id)}
+    if original_path is not None:
+        sets.append("original_path = %(original_path)s")
+        params["original_path"] = original_path
+    if index_status is not None:
+        sets.append("index_status = %(index_status)s")
+        params["index_status"] = index_status
+    if extraction_version is not None:
+        sets.append("extraction_version = %(extraction_version)s")
+        params["extraction_version"] = extraction_version
+    if extraction_warnings is not None:
+        sets.append("extraction_warnings = %(extraction_warnings)s")
+        params["extraction_warnings"] = Jsonb(extraction_warnings)
+    if not sets:
+        return
+    with get_connection() as conn:
+        with conn.transaction():
+            with conn.cursor() as cur:
+                cur.execute(
+                    f"UPDATE documents SET {', '.join(sets)} WHERE id = %(document_id)s::integer;",
+                    params,
+                )
+
+
+def replace_document_chunks(
+    document_id: int,
+    page_count: int,
+    chunks: Sequence[dict[str, Any]],
+    *,
+    embeddings: Optional[Sequence[Sequence[float]]] = None,
+    embedding_model: Optional[str] = None,
+    extraction_version: Optional[str] = None,
+    index_status: str = "ready",
+    extraction_warnings: Optional[list[str]] = None,
+) -> Optional[dict[str, Any]]:
+    """Atomically replace a document's chunks/embeddings (rollback-safe reprocess)."""
+    from psycopg.types.json import Jsonb
+
+    if embeddings is not None and len(embeddings) != len(chunks):
+        raise ValueError("embeddings length must match chunks length.")
+
+    with get_connection() as conn:
+        with conn.transaction():
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT id FROM documents WHERE id = %(document_id)s::integer FOR UPDATE;",
+                    {"document_id": int(document_id)},
+                )
+                if cur.fetchone() is None:
+                    return None
+                cur.execute(
+                    "DELETE FROM chunks WHERE document_id = %(document_id)s::integer;",
+                    {"document_id": int(document_id)},
+                )
+                chunk_ids: list[int] = []
+                for chunk in chunks:
+                    cur.execute(
+                        """
+                        INSERT INTO chunks (document_id, page_number, chunk_index, content)
+                        VALUES (%(document_id)s, %(page_number)s, %(chunk_index)s, %(content)s)
+                        RETURNING id;
+                        """,
+                        {
+                            "document_id": int(document_id),
+                            "page_number": int(chunk["page_number"]),
+                            "chunk_index": int(chunk["chunk_index"]),
+                            "content": str(chunk["content"]),
+                        },
+                    )
+                    chunk_ids.append(int(cur.fetchone()["id"]))
+
+                if embeddings is not None and chunk_ids:
+                    model_name = embedding_model or config.EMBEDDING_MODEL
+                    expected_dim = int(config.EMBEDDING_DIM)
+                    local_rows = []
+                    for cid, vec in zip(chunk_ids, embeddings):
+                        if len(vec) != expected_dim:
+                            raise ValueError(
+                                f"Embedding dimension mismatch for {model_name}: "
+                                f"got {len(vec)}, expected {expected_dim}."
+                            )
+                        local_rows.append(
+                            {
+                                "chunk_id": cid,
+                                "model_name": model_name,
+                                "dim": len(vec),
+                                "vector": encode_vector(vec),
+                            }
+                        )
+                    cur.executemany(
+                        """
+                        INSERT INTO chunk_embeddings_local (chunk_id, model_name, dim, vector)
+                        VALUES (%(chunk_id)s, %(model_name)s, %(dim)s, %(vector)s);
+                        """,
+                        local_rows,
+                    )
+
+                cur.execute(
+                    """
+                    UPDATE documents
+                    SET page_count = %(page_count)s,
+                        extraction_version = COALESCE(%(extraction_version)s, extraction_version),
+                        index_status = %(index_status)s,
+                        extraction_warnings = %(extraction_warnings)s
+                    WHERE id = %(document_id)s::integer
+                    RETURNING
+                        id, filename, file_type, file_size, page_count, workspace,
+                        extraction_version, index_status, extraction_warnings, created_at;
+                    """,
+                    {
+                        "document_id": int(document_id),
+                        "page_count": int(page_count),
+                        "extraction_version": extraction_version,
+                        "index_status": index_status,
+                        "extraction_warnings": (
+                            Jsonb(extraction_warnings) if extraction_warnings else None
+                        ),
+                    },
+                )
+                doc_row = dict(cur.fetchone())
+                doc_row["chunk_count"] = len(chunks)
+                doc_row["embedded_count"] = len(embeddings) if embeddings is not None else 0
+    invalidate_vector_cache()
+    return doc_row
+
+
+def get_all_chunks_for_document(
+    document_id: int,
+    workspace: Optional[str] = None,
+) -> list[dict[str, Any]]:
+    """Return every ordered chunk of a single document (for staged summarization)."""
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT
+                    c.id AS chunk_id,
+                    c.document_id,
+                    d.filename,
+                    d.file_type,
+                    c.page_number,
+                    c.chunk_index,
+                    c.content
+                FROM chunks c
+                JOIN documents d ON d.id = c.document_id
+                WHERE c.document_id = %(document_id)s::integer
+                  AND (%(workspace)s::text IS NULL OR d.workspace = %(workspace)s::text)
+                ORDER BY c.page_number ASC, c.chunk_index ASC, c.id ASC;
+                """,
+                {"document_id": int(document_id), "workspace": workspace},
+            )
+            return [dict(row) for row in cur.fetchall()]
+
+
+def delete_document(document_id: int, workspace: Optional[str] = None) -> bool:
     """Delete a document (cascading its chunks & embeddings). Returns True if removed."""
     with get_connection() as conn:
         with conn.transaction():
             with conn.cursor() as cur:
                 cur.execute(
-                    "DELETE FROM documents WHERE id = %(document_id)s RETURNING id;",
-                    {"document_id": document_id},
+                    """
+                    DELETE FROM documents
+                    WHERE id = %(document_id)s::integer
+                      AND (%(workspace)s::text IS NULL OR workspace = %(workspace)s::text)
+                    RETURNING id;
+                    """,
+                    {"document_id": int(document_id), "workspace": workspace},
                 )
                 deleted = cur.fetchone() is not None
     if deleted:
         invalidate_vector_cache()
     return deleted
+
+
+_CLAUSE_NUM_QUERY_RE = re.compile(r"(?<![0-9.])\d+(?:\.\d+)+(?![0-9.])")
+
+
+def _extract_clause_numbers(query: str) -> list[str]:
+    seen: set[str] = set()
+    out: list[str] = []
+    for num in _CLAUSE_NUM_QUERY_RE.findall(query or ""):
+        if num not in seen:
+            seen.add(num)
+            out.append(num)
+    return out
+
+
+def _highlight_clause_numbers(text: str, clause_nums: Sequence[str]) -> str:
+    if not text or not clause_nums:
+        return text
+    result = text
+    for num in clause_nums:
+        pat = re.compile(rf"(?<!\[\[HL\]\])(?<![0-9.]){re.escape(num)}(?![0-9.])(?![^\[]*\[\[/HL\]\])")
+        result = pat.sub(f"[[HL]]{num}[[/HL]]", result)
+    return result
 
 
 def _search_chunks_bilingual(
@@ -591,6 +961,7 @@ def _search_chunks_bilingual(
     limit: int,
     document_id: Optional[int],
     filter_weak_matches: bool,
+    workspace: Optional[str] = None,
 ) -> list[dict[str, Any]]:
     """Search Amharic and mixed Amharic+English content cleanly.
 
@@ -630,6 +1001,17 @@ def _search_chunks_bilingual(
             match_clauses.append(f"c.content ~ %({pkey})s::text")
             hit_sum_parts.append(
                 f"(CASE WHEN c.content ~ %({pkey})s::text THEN 1 ELSE 0 END)"
+            )
+
+    clause_nums = _extract_clause_numbers(cleaned_query)
+    if clause_nums:
+        for idx, cnum in enumerate(clause_nums):
+            pkey = f"cl_rx_{idx}"
+            params[pkey] = rf"(?<![0-9.]){re.escape(cnum)}(?![0-9.])"
+            match_clauses.append(f"c.content ~ %({pkey})s::text")
+            # Strongly prioritize exact dotted clause numbers (e.g. 3.5 over 3.2 / 3.7).
+            hit_sum_parts.append(
+                f"(CASE WHEN c.content ~ %({pkey})s::text THEN 6 ELSE 0 END)"
             )
 
     if not match_clauses:
@@ -679,9 +1061,11 @@ def _search_chunks_bilingual(
         CROSS JOIN parsed_query pq
         WHERE ({where_match})
           AND (%(document_id)s::integer IS NULL OR c.document_id = %(document_id)s::integer)
+          AND (%(workspace)s::text IS NULL OR d.workspace = %(workspace)s::text)
         ORDER BY matched_terms DESC, score DESC, d.filename ASC, c.page_number ASC, c.chunk_index ASC
         LIMIT %(limit)s::integer;
     """
+    params["workspace"] = workspace
 
     with get_connection() as conn:
         with conn.cursor() as cur:
@@ -690,7 +1074,10 @@ def _search_chunks_bilingual(
 
     results: list[dict[str, Any]] = []
     for row in rows:
-        highlighted = _highlight_ethiopic_terms(row["highlighted_content"], amharic_terms)
+        highlighted = _highlight_clause_numbers(
+            _highlight_ethiopic_terms(row["highlighted_content"], amharic_terms),
+            clause_nums,
+        )
         snippet, is_truncated = extract_best_snippet(highlighted, query=cleaned_query)
         matched_count = int(row["matched_terms"])
         # Ensure pure substring Amharic matches still report a positive relevance score.
@@ -731,6 +1118,7 @@ def search_chunks_keyword(
     document_id: Optional[int] = None,
     *,
     filter_weak_matches: bool = False,
+    workspace: Optional[str] = None,
 ) -> list[dict[str, Any]]:
     """Run OR-based, stemmed PostgreSQL FTS ranked by matched term coverage + proximity.
 
@@ -752,9 +1140,28 @@ def search_chunks_keyword(
             limit=limit,
             document_id=document_id,
             filter_weak_matches=filter_weak_matches,
+            workspace=workspace,
         )
 
-    sql = """
+    clause_nums = _extract_clause_numbers(cleaned_query)
+    params: dict[str, Any] = {
+        "query": cleaned_query,
+        "document_id": document_id,
+        "workspace": workspace,
+        "limit": int(limit),
+    }
+    clause_match_parts: list[str] = []
+    clause_hit_parts: list[str] = []
+    for idx, cnum in enumerate(clause_nums):
+        pkey = f"cl_rx_{idx}"
+        params[pkey] = rf"(?<![0-9.]){re.escape(cnum)}(?![0-9.])"
+        clause_match_parts.append(f"c.content ~ %({pkey})s::text")
+        clause_hit_parts.append(f"(CASE WHEN c.content ~ %({pkey})s::text THEN 6 ELSE 0 END)")
+
+    where_extra = f" OR {' OR '.join(clause_match_parts)}" if clause_match_parts else ""
+    hits_extra = f" + {' + '.join(clause_hit_parts)}" if clause_hit_parts else ""
+
+    sql = f"""
         WITH parsed_query AS (
             SELECT
                 plainto_tsquery('english', %(query)s::text) AS tsq_and,
@@ -771,43 +1178,42 @@ def search_chunks_keyword(
             c.page_number,
             c.chunk_index,
             c.content,
-            ts_headline(
-                'english',
-                c.content,
-                pq.tsq,
-                'StartSel=[[HL]], StopSel=[[/HL]], HighlightAll=true'
-            ) AS highlighted_content,
-            ts_rank_cd(c.search_vector, pq.tsq, 1) AS score,
+            CASE
+                WHEN pq.tsq IS NOT NULL AND c.search_vector @@ pq.tsq THEN
+                    ts_headline(
+                        'english',
+                        c.content,
+                        pq.tsq,
+                        'StartSel=[[HL]], StopSel=[[/HL]], HighlightAll=true'
+                    )
+                ELSE c.content
+            END AS highlighted_content,
+            CASE WHEN pq.tsq IS NOT NULL THEN ts_rank_cd(c.search_vector, pq.tsq, 1) ELSE 0.0 END AS score,
             (
-                SELECT COUNT(*)::integer
-                FROM unnest(string_to_array(pq.tsq_and::text, ' & ')) AS tok
-                WHERE tok <> '' AND c.search_vector @@ tok::tsquery
-            ) AS matched_terms
+                COALESCE((
+                    SELECT COUNT(*)::integer
+                    FROM unnest(string_to_array(pq.tsq_and::text, ' & ')) AS tok
+                    WHERE tok <> '' AND c.search_vector @@ tok::tsquery
+                ), 0){hits_extra}
+            )::integer AS matched_terms
         FROM chunks c
         JOIN documents d ON d.id = c.document_id
         CROSS JOIN parsed_query pq
-        WHERE pq.tsq IS NOT NULL
-          AND c.search_vector @@ pq.tsq
+        WHERE ((pq.tsq IS NOT NULL AND c.search_vector @@ pq.tsq){where_extra})
           AND (%(document_id)s::integer IS NULL OR c.document_id = %(document_id)s::integer)
+          AND (%(workspace)s::text IS NULL OR d.workspace = %(workspace)s::text)
         ORDER BY matched_terms DESC, score DESC, d.filename ASC, c.page_number ASC, c.chunk_index ASC
         LIMIT %(limit)s::integer;
     """
 
     with get_connection() as conn:
         with conn.cursor() as cur:
-            cur.execute(
-                sql,
-                {
-                    "query": cleaned_query,
-                    "document_id": document_id,
-                    "limit": int(limit),
-                },
-            )
+            cur.execute(sql, params)
             rows = cur.fetchall()
 
     results: list[dict[str, Any]] = []
     for row in rows:
-        highlighted = row["highlighted_content"]
+        highlighted = _highlight_clause_numbers(row["highlighted_content"], clause_nums)
         snippet, is_truncated = extract_best_snippet(
             highlighted,
             query=cleaned_query,
@@ -893,6 +1299,7 @@ def get_ai_fallback_chunks(
     query: str,
     limit: int = config.AI_MAX_CONTEXT_PASSAGES,
     document_id: Optional[int] = None,
+    workspace: Optional[str] = None,
 ) -> list[dict[str, Any]]:
     """Retrieve pattern-matched or opening chunks when FTS finds 0 literal hits.
 
@@ -930,12 +1337,14 @@ def get_ai_fallback_chunks(
                     JOIN documents d ON d.id = c.document_id
                     WHERE c.content ~* %(pattern)s::text
                       AND (%(document_id)s::integer IS NULL OR c.document_id = %(document_id)s::integer)
+                      AND (%(workspace)s::text IS NULL OR d.workspace = %(workspace)s::text)
                     ORDER BY d.created_at DESC, c.page_number ASC, c.chunk_index ASC
                     LIMIT %(limit)s::integer;
                     """,
                     {
                         "pattern": combined_pattern,
                         "document_id": document_id,
+                        "workspace": workspace,
                         "limit": int(limit),
                     },
                 )
@@ -955,11 +1364,13 @@ def get_ai_fallback_chunks(
                     FROM chunks c
                     JOIN documents d ON d.id = c.document_id
                     WHERE (%(document_id)s::integer IS NULL OR c.document_id = %(document_id)s::integer)
+                      AND (%(workspace)s::text IS NULL OR d.workspace = %(workspace)s::text)
                     ORDER BY d.created_at DESC, c.page_number ASC, c.chunk_index ASC
                     LIMIT %(limit)s::integer;
                     """,
                     {
                         "document_id": document_id,
+                        "workspace": workspace,
                         "limit": int(limit),
                     },
                 )
@@ -1032,19 +1443,58 @@ def get_unembedded_chunks(
             return [dict(row) for row in cur.fetchall()]
 
 
-def get_embedding_stats(model_name: str) -> dict[str, Any]:
+def get_unembedded_chunks_for_document(
+    document_id: int,
+    model_name: str,
+    limit: int = 500,
+) -> list[dict[str, Any]]:
+    """Return chunks for one document missing an embedding for `model_name`."""
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT c.id, c.content
+                FROM chunks c
+                LEFT JOIN chunk_embeddings_local e
+                  ON e.chunk_id = c.id AND e.model_name = %(model_name)s::text
+                WHERE c.document_id = %(document_id)s::integer
+                  AND e.chunk_id IS NULL
+                ORDER BY c.id ASC
+                LIMIT %(limit)s::integer;
+                """,
+                {
+                    "document_id": int(document_id),
+                    "model_name": model_name,
+                    "limit": int(limit),
+                },
+            )
+            return [dict(row) for row in cur.fetchall()]
+
+
+def get_embedding_stats(model_name: str, workspace: Optional[str] = None) -> dict[str, Any]:
     """Return total/embedded/missing chunk counts for the local embedding store."""
     with get_connection() as conn:
         with conn.cursor() as cur:
-            cur.execute("SELECT COUNT(*)::integer AS cnt FROM chunks;")
+            cur.execute(
+                """
+                SELECT COUNT(*)::integer AS cnt
+                FROM chunks c
+                JOIN documents d ON d.id = c.document_id
+                WHERE (%(workspace)s::text IS NULL OR d.workspace = %(workspace)s::text);
+                """,
+                {"workspace": workspace},
+            )
             total = int(cur.fetchone()["cnt"])
             cur.execute(
                 """
                 SELECT COUNT(*)::integer AS cnt
-                FROM chunk_embeddings_local
-                WHERE model_name = %(model_name)s::text;
+                FROM chunk_embeddings_local e
+                JOIN chunks c ON c.id = e.chunk_id
+                JOIN documents d ON d.id = c.document_id
+                WHERE e.model_name = %(model_name)s::text
+                  AND (%(workspace)s::text IS NULL OR d.workspace = %(workspace)s::text);
                 """,
-                {"model_name": model_name},
+                {"model_name": model_name, "workspace": workspace},
             )
             embedded = int(cur.fetchone()["cnt"])
     return {
@@ -1108,7 +1558,10 @@ def _load_vector_cache(model_name: str) -> tuple[np.ndarray, np.ndarray, np.ndar
     return chunk_ids, doc_ids, matrix
 
 
-def get_chunks_by_ids(chunk_ids: Sequence[int]) -> dict[int, dict[str, Any]]:
+def get_chunks_by_ids(
+    chunk_ids: Sequence[int],
+    workspace: Optional[str] = None,
+) -> dict[int, dict[str, Any]]:
     """Hydrate chunk + document metadata for a set of chunk IDs."""
     if not chunk_ids:
         return {}
@@ -1127,9 +1580,10 @@ def get_chunks_by_ids(chunk_ids: Sequence[int]) -> dict[int, dict[str, Any]]:
                     c.content
                 FROM chunks c
                 JOIN documents d ON d.id = c.document_id
-                WHERE c.id = ANY(%(chunk_ids)s::integer[]);
+                WHERE c.id = ANY(%(chunk_ids)s::integer[])
+                  AND (%(workspace)s::text IS NULL OR d.workspace = %(workspace)s::text);
                 """,
-                {"chunk_ids": ids_list},
+                {"chunk_ids": ids_list, "workspace": workspace},
             )
             rows = cur.fetchall()
     return {int(row["id"]): _format_fallback_row(row) for row in rows}
@@ -1141,6 +1595,7 @@ def search_chunks_semantic(
     limit: int = 10,
     document_id: Optional[int] = None,
     min_score: float = 0.0,
+    workspace: Optional[str] = None,
 ) -> list[dict[str, Any]]:
     """Fast in-memory NumPy cosine similarity search over cached normalized vectors."""
     if limit <= 0:
@@ -1156,6 +1611,15 @@ def search_chunks_semantic(
 
     if document_id is not None:
         mask = doc_ids == int(document_id)
+        if not np.any(mask):
+            return []
+        cand_ids = chunk_ids[mask]
+        cand_matrix = matrix[mask]
+    elif workspace is not None:
+        allowed_docs = {int(d["id"]) for d in list_documents(workspace=workspace)}
+        if not allowed_docs:
+            return []
+        mask = np.isin(doc_ids, list(allowed_docs))
         if not np.any(mask):
             return []
         cand_ids = chunk_ids[mask]
@@ -1177,7 +1641,7 @@ def search_chunks_semantic(
     top_idx = top_idx[np.argsort(scores[top_idx])[::-1]]
 
     selected_ids = [int(cand_ids[i]) for i in top_idx]
-    hydrated = get_chunks_by_ids(selected_ids)
+    hydrated = get_chunks_by_ids(selected_ids, workspace=workspace)
 
     results: list[dict[str, Any]] = []
     for i in top_idx:
@@ -1296,12 +1760,87 @@ def fuse_hybrid_results(
 
 
 # ---------------------------------------------------------------------------
-# Persistent chat conversations & messages
+# Persistent chat conversations & messages (reference-only sources for privacy)
 # ---------------------------------------------------------------------------
+
+def _to_source_refs(sources: Optional[list[dict[str, Any]]]) -> Optional[list[dict[str, Any]]]:
+    """Strip full document text before persisting messages.sources."""
+    if sources is None:
+        return None
+    refs: list[dict[str, Any]] = []
+    for s in sources:
+        refs.append(
+            {
+                "source_id": s.get("source_id"),
+                "chunk_id": s.get("chunk_id"),
+                "document_id": s.get("document_id"),
+                "filename": s.get("filename"),
+                "file_type": s.get("file_type"),
+                "page_number": s.get("page_number"),
+                "chunk_index": s.get("chunk_index"),
+                "match_type": s.get("match_type"),
+                "semantic_score": s.get("semantic_score"),
+                "matched_terms": s.get("matched_terms"),
+            }
+        )
+    return refs
+
+
+def _hydrate_message_sources(
+    msgs: list[dict[str, Any]],
+    workspace: Optional[str] = None,
+) -> list[dict[str, Any]]:
+    """Re-hydrate live chunk text from current authorized documents; drop deleted text."""
+    needed_ids: list[int] = []
+    for msg in msgs:
+        for s in msg.get("sources") or []:
+            cid = s.get("chunk_id")
+            if cid is not None:
+                needed_ids.append(int(cid))
+    live = get_chunks_by_ids(list(set(needed_ids)), workspace=workspace) if needed_ids else {}
+
+    for msg in msgs:
+        raw_sources = msg.get("sources")
+        if not raw_sources:
+            continue
+        hydrated_list: list[dict[str, Any]] = []
+        for s in raw_sources:
+            cid = s.get("chunk_id")
+            live_chunk = live.get(int(cid)) if cid is not None else None
+            if live_chunk is not None:
+                merged = dict(live_chunk)
+                for key in ("source_id", "match_type", "semantic_score", "matched_terms"):
+                    if s.get(key) is not None:
+                        merged[key] = s.get(key)
+                merged["deleted"] = False
+                hydrated_list.append(merged)
+            else:
+                hydrated_list.append(
+                    {
+                        "source_id": s.get("source_id"),
+                        "chunk_id": cid,
+                        "document_id": s.get("document_id"),
+                        "filename": s.get("filename") or "Removed document",
+                        "file_type": s.get("file_type") or "pdf",
+                        "page_number": s.get("page_number") or 0,
+                        "chunk_index": s.get("chunk_index") or 0,
+                        "content": "",
+                        "highlighted_content": "",
+                        "snippet": "",
+                        "is_truncated": False,
+                        "match_type": s.get("match_type") or "deleted",
+                        "deleted": True,
+                    }
+                )
+        msg["sources"] = hydrated_list
+    return msgs
+
 
 def create_conversation(
     title: str = "New chat",
     document_id: Optional[int] = None,
+    workspace: str = "default",
+    owner_user_id: Optional[int] = None,
 ) -> dict[str, Any]:
     """Create a new chat conversation record."""
     clean_title = (title or "New chat").strip()[:80] or "New chat"
@@ -1310,18 +1849,26 @@ def create_conversation(
             with conn.cursor() as cur:
                 cur.execute(
                     """
-                    INSERT INTO conversations (title, document_id)
-                    VALUES (%(title)s, %(document_id)s)
-                    RETURNING id, title, document_id, created_at, updated_at;
+                    INSERT INTO conversations (title, document_id, workspace, owner_user_id)
+                    VALUES (%(title)s, %(document_id)s, %(workspace)s, %(owner_user_id)s)
+                    RETURNING id, title, document_id, workspace, owner_user_id, created_at, updated_at;
                     """,
-                    {"title": clean_title, "document_id": document_id},
+                    {
+                        "title": clean_title,
+                        "document_id": document_id,
+                        "workspace": workspace or config.DEFAULT_WORKSPACE,
+                        "owner_user_id": owner_user_id,
+                    },
                 )
                 row = dict(cur.fetchone())
                 row["message_count"] = 0
                 return row
 
 
-def list_conversations(limit: int = 50) -> list[dict[str, Any]]:
+def list_conversations(
+    limit: int = 50,
+    workspace: Optional[str] = None,
+) -> list[dict[str, Any]]:
     """List saved chat conversations ordered most recently updated first."""
     with get_connection() as conn:
         with conn.cursor() as cur:
@@ -1331,31 +1878,37 @@ def list_conversations(limit: int = 50) -> list[dict[str, Any]]:
                     c.id,
                     c.title,
                     c.document_id,
+                    c.workspace,
                     c.created_at,
                     c.updated_at,
                     COUNT(m.id)::integer AS message_count
                 FROM conversations c
                 LEFT JOIN messages m ON m.conversation_id = c.id
+                WHERE (%(workspace)s::text IS NULL OR c.workspace = %(workspace)s::text)
                 GROUP BY c.id
                 ORDER BY c.updated_at DESC, c.id DESC
                 LIMIT %(limit)s::integer;
                 """,
-                {"limit": int(limit)},
+                {"limit": int(limit), "workspace": workspace},
             )
             return [dict(row) for row in cur.fetchall()]
 
 
-def get_conversation_with_messages(conversation_id: int) -> Optional[dict[str, Any]]:
-    """Fetch a single conversation and all of its ordered messages."""
+def get_conversation_with_messages(
+    conversation_id: int,
+    workspace: Optional[str] = None,
+) -> Optional[dict[str, Any]]:
+    """Fetch a single conversation and re-hydrate authorized live message sources."""
     with get_connection() as conn:
         with conn.cursor() as cur:
             cur.execute(
                 """
-                SELECT id, title, document_id, created_at, updated_at
+                SELECT id, title, document_id, workspace, owner_user_id, created_at, updated_at
                 FROM conversations
-                WHERE id = %(conversation_id)s::integer;
+                WHERE id = %(conversation_id)s::integer
+                  AND (%(workspace)s::text IS NULL OR workspace = %(workspace)s::text);
                 """,
-                {"conversation_id": int(conversation_id)},
+                {"conversation_id": int(conversation_id), "workspace": workspace},
             )
             conv = cur.fetchone()
             if conv is None:
@@ -1372,6 +1925,7 @@ def get_conversation_with_messages(conversation_id: int) -> Optional[dict[str, A
             )
             msgs = [dict(row) for row in cur.fetchall()]
 
+    _hydrate_message_sources(msgs, workspace=workspace or conv["workspace"])
     result = dict(conv)
     result["messages"] = msgs
     return result
@@ -1386,9 +1940,10 @@ def append_message(
     sources: Optional[list[dict[str, Any]]] = None,
     ai_error: Optional[str] = None,
 ) -> dict[str, Any]:
-    """Append a user or assistant message and bump the conversation's updated_at."""
+    """Append a message storing only lightweight source refs (never full source text)."""
     from psycopg.types.json import Jsonb
 
+    source_refs = _to_source_refs(sources)
     with get_connection() as conn:
         with conn.transaction():
             with conn.cursor() as cur:
@@ -1403,7 +1958,7 @@ def append_message(
                         "role": role,
                         "content": content,
                         "mode": mode,
-                        "sources": Jsonb(sources) if sources is not None else None,
+                        "sources": Jsonb(source_refs) if source_refs is not None else None,
                         "ai_error": ai_error,
                     },
                 )
@@ -1431,13 +1986,255 @@ def update_conversation_title(conversation_id: int, title: str) -> None:
                 )
 
 
-def delete_conversation(conversation_id: int) -> bool:
+def delete_conversation(
+    conversation_id: int,
+    workspace: Optional[str] = None,
+) -> bool:
     """Delete a conversation and cascade-delete all of its messages."""
     with get_connection() as conn:
         with conn.transaction():
             with conn.cursor() as cur:
                 cur.execute(
-                    "DELETE FROM conversations WHERE id = %(conversation_id)s::integer RETURNING id;",
-                    {"conversation_id": int(conversation_id)},
+                    """
+                    DELETE FROM conversations
+                    WHERE id = %(conversation_id)s::integer
+                      AND (%(workspace)s::text IS NULL OR workspace = %(workspace)s::text)
+                    RETURNING id;
+                    """,
+                    {"conversation_id": int(conversation_id), "workspace": workspace},
                 )
                 return cur.fetchone() is not None
+
+
+# ---------------------------------------------------------------------------
+# Background indexing jobs queue
+# ---------------------------------------------------------------------------
+
+def create_indexing_job(
+    document_id: int,
+    total_chunks: int,
+    workspace: str = "default",
+) -> dict[str, Any]:
+    with get_connection() as conn:
+        with conn.transaction():
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO indexing_jobs (document_id, workspace, status, total_chunks)
+                    VALUES (%(document_id)s, %(workspace)s, 'pending', %(total_chunks)s)
+                    RETURNING *;
+                    """,
+                    {
+                        "document_id": int(document_id),
+                        "workspace": workspace or config.DEFAULT_WORKSPACE,
+                        "total_chunks": int(total_chunks),
+                    },
+                )
+                return dict(cur.fetchone())
+
+
+def update_indexing_job(
+    job_id: int,
+    *,
+    status: str,
+    embedded_chunks: Optional[int] = None,
+    error_message: Optional[str] = None,
+    increment_attempts: bool = False,
+) -> Optional[dict[str, Any]]:
+    sets = ["status = %(status)s", "updated_at = NOW()"]
+    params: dict[str, Any] = {"job_id": int(job_id), "status": status}
+    if embedded_chunks is not None:
+        sets.append("embedded_chunks = %(embedded_chunks)s")
+        params["embedded_chunks"] = int(embedded_chunks)
+    if error_message is not None:
+        sets.append("error_message = %(error_message)s")
+        params["error_message"] = error_message
+    if increment_attempts:
+        sets.append("attempts = attempts + 1")
+    with get_connection() as conn:
+        with conn.transaction():
+            with conn.cursor() as cur:
+                cur.execute(
+                    f"""
+                    UPDATE indexing_jobs
+                    SET {', '.join(sets)}
+                    WHERE id = %(job_id)s::integer
+                    RETURNING *;
+                    """,
+                    params,
+                )
+                row = cur.fetchone()
+                return dict(row) if row else None
+
+
+def get_indexing_job(job_id: int, workspace: Optional[str] = None) -> Optional[dict[str, Any]]:
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT j.*, d.filename
+                FROM indexing_jobs j
+                JOIN documents d ON d.id = j.document_id
+                WHERE j.id = %(job_id)s::integer
+                  AND (%(workspace)s::text IS NULL OR j.workspace = %(workspace)s::text);
+                """,
+                {"job_id": int(job_id), "workspace": workspace},
+            )
+            row = cur.fetchone()
+            return dict(row) if row else None
+
+
+def list_indexing_jobs(
+    limit: int = 50,
+    workspace: Optional[str] = None,
+) -> list[dict[str, Any]]:
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT j.*, d.filename
+                FROM indexing_jobs j
+                JOIN documents d ON d.id = j.document_id
+                WHERE (%(workspace)s::text IS NULL OR j.workspace = %(workspace)s::text)
+                ORDER BY j.id DESC
+                LIMIT %(limit)s::integer;
+                """,
+                {"limit": int(limit), "workspace": workspace},
+            )
+            return [dict(row) for row in cur.fetchall()]
+
+
+# ---------------------------------------------------------------------------
+# Optional multi-user authentication & workspace RBAC (stdlib scrypt)
+# ---------------------------------------------------------------------------
+
+def _hash_password(password: str, salt: Optional[bytes] = None) -> str:
+    salt_bytes = salt if salt is not None else os.urandom(16)
+    digest = hashlib.scrypt(password.encode("utf-8"), salt=salt_bytes, n=16384, r=8, p=1)
+    return f"{salt_bytes.hex()}${digest.hex()}"
+
+
+def _verify_password(password: str, stored_hash: str) -> bool:
+    try:
+        salt_hex, digest_hex = stored_hash.split("$", 1)
+        expected = bytes.fromhex(digest_hex)
+        actual = hashlib.scrypt(
+            password.encode("utf-8"), salt=bytes.fromhex(salt_hex), n=16384, r=8, p=1
+        )
+        return hmac.compare_digest(actual, expected)
+    except Exception:
+        return False
+
+
+def count_users() -> int:
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT COUNT(*)::integer AS cnt FROM users;")
+            return int(cur.fetchone()["cnt"])
+
+
+def create_user(
+    username: str,
+    password: str,
+    *,
+    role: str = "member",
+    workspace: str = "default",
+) -> dict[str, Any]:
+    clean_user = (username or "").strip().lower()
+    if len(clean_user) < 2 or len(password or "") < 6:
+        raise ValueError("Username must be >= 2 chars and password >= 6 chars.")
+    pw_hash = _hash_password(password)
+    with get_connection() as conn:
+        with conn.transaction():
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO users (username, password_hash, role, workspace)
+                    VALUES (%(username)s, %(password_hash)s, %(role)s, %(workspace)s)
+                    RETURNING id, username, role, workspace, created_at;
+                    """,
+                    {
+                        "username": clean_user,
+                        "password_hash": pw_hash,
+                        "role": role,
+                        "workspace": (workspace or config.DEFAULT_WORKSPACE).strip(),
+                    },
+                )
+                return dict(cur.fetchone())
+
+
+def authenticate_user(username: str, password: str) -> Optional[dict[str, Any]]:
+    clean_user = (username or "").strip().lower()
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT id, username, password_hash, role, workspace, created_at
+                FROM users
+                WHERE username = %(username)s;
+                """,
+                {"username": clean_user},
+            )
+            row = cur.fetchone()
+    if row is None or not _verify_password(password or "", row["password_hash"]):
+        return None
+    return {
+        "id": row["id"],
+        "username": row["username"],
+        "role": row["role"],
+        "workspace": row["workspace"],
+        "created_at": row["created_at"],
+    }
+
+
+def create_session(user_id: int, ttl_hours: int = 168) -> str:
+    raw_token = secrets.token_urlsafe(32)
+    token_hash = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+    with get_connection() as conn:
+        with conn.transaction():
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO sessions (token_hash, user_id, expires_at)
+                    VALUES (
+                        %(token_hash)s,
+                        %(user_id)s,
+                        NOW() + (%(ttl_hours)s::text || ' hours')::interval
+                    );
+                    """,
+                    {"token_hash": token_hash, "user_id": int(user_id), "ttl_hours": int(ttl_hours)},
+                )
+    return raw_token
+
+
+def get_user_by_session_token(raw_token: str) -> Optional[dict[str, Any]]:
+    if not raw_token:
+        return None
+    token_hash = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT u.id, u.username, u.role, u.workspace, u.created_at
+                FROM sessions s
+                JOIN users u ON u.id = s.user_id
+                WHERE s.token_hash = %(token_hash)s
+                  AND s.expires_at > NOW();
+                """,
+                {"token_hash": token_hash},
+            )
+            row = cur.fetchone()
+            return dict(row) if row else None
+
+
+def delete_session(raw_token: str) -> None:
+    if not raw_token:
+        return
+    token_hash = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+    with get_connection() as conn:
+        with conn.transaction():
+            with conn.cursor() as cur:
+                cur.execute(
+                    "DELETE FROM sessions WHERE token_hash = %(token_hash)s;",
+                    {"token_hash": token_hash},
+                )
