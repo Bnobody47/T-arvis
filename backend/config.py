@@ -54,7 +54,7 @@ def _parse_bool(name: str, default: bool = False) -> bool:
     return raw.strip().lower() in ("1", "true", "yes", "on")
 
 
-def _parse_positive_float(name: str, default: float) -> float:
+def _parse_float(name: str, default: float, *, allow_zero: bool = False) -> float:
     raw = os.getenv(name)
     if raw is None or raw.strip() == "":
         return default
@@ -62,9 +62,16 @@ def _parse_positive_float(name: str, default: float) -> float:
         value = float(raw.strip())
     except ValueError as exc:
         raise ValueError(f"{name} must be a number, got {raw!r}.") from exc
-    if value <= 0:
+    if allow_zero:
+        if value < 0:
+            raise ValueError(f"{name} must be >= 0, got {value}.")
+    elif value <= 0:
         raise ValueError(f"{name} must be > 0, got {value}.")
     return value
+
+
+def _parse_positive_float(name: str, default: float) -> float:
+    return _parse_float(name, default, allow_zero=False)
 
 
 def _parse_origins(raw: str | None) -> list[str]:
@@ -111,17 +118,26 @@ EMBEDDING_BATCH_SIZE: int = _parse_positive_int("EMBEDDING_BATCH_SIZE", 16)
 # Optional pgvector opt-in (keep false on Windows without pgvector extension).
 ENABLE_VECTOR_SEARCH: bool = _parse_bool("ENABLE_VECTOR_SEARCH", default=False)
 OLLAMA_BASE_URL: str = (os.getenv("OLLAMA_BASE_URL") or "http://localhost:11434").strip()
-OLLAMA_MODEL: str = (os.getenv("OLLAMA_MODEL") or "llama3.2:3b").strip()
+OLLAMA_MODEL: str = (os.getenv("OLLAMA_MODEL") or "qwen3:4b").strip()
+OLLAMA_THINK: bool = _parse_bool("OLLAMA_THINK", default=False)
+OLLAMA_TEMPERATURE: float = _parse_float("OLLAMA_TEMPERATURE", 0.1, allow_zero=True)
+OLLAMA_TOP_P: float = _parse_positive_float("OLLAMA_TOP_P", 0.85)
+OLLAMA_REPEAT_PENALTY: float = _parse_positive_float("OLLAMA_REPEAT_PENALTY", 1.08)
 OLLAMA_TIMEOUT_SECONDS: float = _parse_positive_float("OLLAMA_TIMEOUT_SECONDS", 120.0)
 OLLAMA_KEEP_ALIVE: str = (os.getenv("OLLAMA_KEEP_ALIVE") or "30m").strip()
-# Smaller KV cache speeds up prefill and fits more layers on lower-VRAM GPUs.
-OLLAMA_NUM_CTX: int = _parse_positive_int("OLLAMA_NUM_CTX", 1536)
-OLLAMA_NUM_PREDICT: int = _parse_positive_int("OLLAMA_NUM_PREDICT", 220)
-# Keep AI prompt context compact so small local models (e.g. llama3.2:1b) stay accurate.
-AI_MAX_CONTEXT_PASSAGES: int = _parse_positive_int("AI_MAX_CONTEXT_PASSAGES", 2)
+OLLAMA_NUM_CTX: int = _parse_positive_int("OLLAMA_NUM_CTX", 8192)
+OLLAMA_NUM_PREDICT: int = _parse_positive_int("OLLAMA_NUM_PREDICT", 768)
+
+# Retrieval, reranking, expansion, validation & debug settings
+ENABLE_QUERY_EXPANSION: bool = _parse_bool("ENABLE_QUERY_EXPANSION", default=True)
+ENABLE_RERANKING: bool = _parse_bool("ENABLE_RERANKING", default=True)
+RETRIEVAL_TOP_K: int = _parse_positive_int("RETRIEVAL_TOP_K", 20)
+RERANK_TOP_K: int = _parse_positive_int("RERANK_TOP_K", 10)
+AI_MAX_CONTEXT_PASSAGES: int = _parse_positive_int("AI_MAX_CONTEXT_PASSAGES", 6)
+ENABLE_RESPONSE_VALIDATION: bool = _parse_bool("ENABLE_RESPONSE_VALIDATION", default=True)
+ENABLE_RAG_DEBUG: bool = _parse_bool("ENABLE_RAG_DEBUG", default=False)
 # Language mode for responses to Amharic queries:
-#   "auto"    -> Amharic for strong multilingual models (qwen3/qwen2.5/gemma3),
-#                clear English (with verbatim Amharic quotes) for small models (gemma2:2b/llama3.2)
+#   "auto"    -> match the question language on any model
 #   "amharic" -> always force Amharic output
 #   "english" -> always answer in clear English
 ALLOWED_AMHARIC_ANSWER_MODES: Final[tuple[str, ...]] = ("auto", "amharic", "english")
@@ -147,8 +163,8 @@ DATA_DIR: Path = Path(
     (os.getenv("DATA_DIR") or str(BACKEND_DIR / "storage")).strip()
 )
 ORIGINALS_DIR: Path = DATA_DIR / "originals"
-PDF_EXTRACTION_VERSION: Final[str] = "pdfplumber-v1"
-DOCX_EXTRACTION_VERSION: Final[str] = "docx-v2"
+PDF_EXTRACTION_VERSION: Final[str] = "pdfplumber-v2"
+DOCX_EXTRACTION_VERSION: Final[str] = "docx-v3"
 
 # Optional multi-user authentication & workspace isolation (false for single-user local dev)
 AUTH_ENABLED: bool = _parse_bool("AUTH_ENABLED", default=False)

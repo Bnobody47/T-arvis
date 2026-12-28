@@ -18,8 +18,17 @@ from pydantic import BaseModel, Field
 import ai_service
 import config
 import db
-import fact_extractor
 import ocr_utils
+from query_engine import (
+    analyze_question,
+    classify_conversation_dependency,
+    expand_query_deterministic,
+)
+from reranker import (
+    detect_conflicting_versions,
+    expand_neighbor_passages,
+    rerank_candidates,
+)
 from doc_utils import (
     FileTooLargeError,
     PDFProcessingError,
@@ -359,7 +368,7 @@ def ai_status() -> dict[str, Any]:
 def embeddings_status(
     user: dict[str, Any] = Depends(get_current_user),
 ) -> dict[str, Any]:
-    """Return indexing counts for Option A local BYTEA embeddings."""
+    """Return indexing counts & model compatibility for Option A local BYTEA embeddings."""
     if not config.is_hybrid_search_enabled():
         return {
             "enabled": False,
@@ -367,12 +376,17 @@ def embeddings_status(
             "total_chunks": 0,
             "embedded_chunks": 0,
             "missing_chunks": 0,
+            "has_mismatch": False,
+            "incompatible_models": [],
         }
-    stats = db.get_embedding_stats(
+    ws = _scope_workspace(user)
+    stats = db.get_embedding_stats(config.EMBEDDING_MODEL, workspace=ws)
+    compat = db.get_embedding_compatibility(
         config.EMBEDDING_MODEL,
-        workspace=_scope_workspace(user),
+        expected_dim=config.EMBEDDING_DIM,
+        workspace=ws,
     )
-    return {"enabled": True, **stats}
+    return {"enabled": True, **stats, **compat}
 
 
 @app.post("/embeddings/backfill")
@@ -808,37 +822,56 @@ def _run_hybrid_retrieval(
     top_k: int,
     scoped_doc_id: Optional[int],
     workspace: Optional[str] = None,
+    *,
+    expanded_terms: Optional[list[str]] = None,
 ) -> tuple[list[dict[str, Any]], str, Optional[str]]:
-    """Run PostgreSQL FTS and Ollama embedding similarity in parallel, fused via RRF."""
-    cand_limit = max(top_k * 2, 10)
+    """Run FTS + normalized Amharic + expanded keyword + semantic RRF fusion."""
+    cand_limit = max(int(config.RETRIEVAL_TOP_K), top_k * 2, 10)
     model = config.EMBEDDING_MODEL
     embed_stats = db.get_embedding_stats(model, workspace=workspace)
+    compat = db.get_embedding_compatibility(model, expected_dim=config.EMBEDDING_DIM, workspace=workspace)
+
+    expanded_query = f"{cleaned_query} {' '.join(expanded_terms)}".strip() if expanded_terms else ""
 
     if embed_stats["embedded_chunks"] == 0:
         kw_only = db.search_chunks_keyword(
             query=cleaned_query,
-            limit=top_k,
+            limit=cand_limit,
             document_id=scoped_doc_id,
-            filter_weak_matches=True,
+            filter_weak_matches=False,
             workspace=workspace,
         )
+        if expanded_query:
+            existing_ids = {int(r["chunk_id"]) for r in kw_only}
+            for row in db.search_chunks_keyword(
+                query=expanded_query,
+                limit=cand_limit,
+                document_id=scoped_doc_id,
+                filter_weak_matches=False,
+                workspace=workspace,
+            ):
+                if int(row["chunk_id"]) not in existing_ids:
+                    kw_only.append(row)
+                    existing_ids.add(int(row["chunk_id"]))
         for item in kw_only:
             item.setdefault("match_type", "keyword")
             item.setdefault("semantic_score", None)
         warning = (
-            "embeddings_missing"
-            if embed_stats["total_chunks"] > 0
-            else None
+            "embedding_model_mismatch"
+            if compat.get("has_mismatch")
+            else ("embeddings_missing" if embed_stats["total_chunks"] > 0 else None)
         )
-        return kw_only, "keyword", warning
+        return kw_only[:cand_limit], "keyword", warning
 
     retrieval_warning: Optional[str] = None
-    if embed_stats.get("missing_chunks", 0) > 0:
+    if compat.get("has_mismatch"):
+        retrieval_warning = "embedding_model_mismatch"
+    elif embed_stats.get("missing_chunks", 0) > 0:
         retrieval_warning = (
             f"partial_embeddings:{embed_stats['embedded_chunks']}/{embed_stats['total_chunks']}"
         )
 
-    with ThreadPoolExecutor(max_workers=2) as pool:
+    with ThreadPoolExecutor(max_workers=3) as pool:
         kw_future = pool.submit(
             db.search_chunks_keyword,
             cleaned_query,
@@ -847,25 +880,38 @@ def _run_hybrid_retrieval(
             filter_weak_matches=False,
             workspace=workspace,
         )
+        exp_future = (
+            pool.submit(
+                db.search_chunks_keyword,
+                expanded_query,
+                cand_limit,
+                scoped_doc_id,
+                filter_weak_matches=False,
+                workspace=workspace,
+            )
+            if expanded_query
+            else None
+        )
         emb_future = pool.submit(ai_service.embed_query_cached, cleaned_query)
         kw_results = kw_future.result()
+        if exp_future is not None:
+            exp_rows = exp_future.result()
+            existing_ids = {int(r["chunk_id"]) for r in kw_results}
+            for row in exp_rows:
+                cid = int(row["chunk_id"])
+                if cid not in existing_ids:
+                    kw_results.append(row)
+                    existing_ids.add(cid)
         try:
             q_vector = emb_future.result()
         except ai_service.OllamaError:
             q_vector = None
 
     if q_vector is None:
-        filtered_kw = db.search_chunks_keyword(
-            query=cleaned_query,
-            limit=top_k,
-            document_id=scoped_doc_id,
-            filter_weak_matches=True,
-            workspace=workspace,
-        )
-        for item in filtered_kw:
+        for item in kw_results:
             item.setdefault("match_type", "keyword")
             item.setdefault("semantic_score", None)
-        return filtered_kw, "keyword", "embedding_unavailable"
+        return kw_results[:cand_limit], "keyword", "embedding_unavailable"
 
     sem_results = db.search_chunks_semantic(
         query_vector=q_vector,
@@ -882,9 +928,9 @@ def _run_hybrid_retrieval(
     fused = db.fuse_hybrid_results(
         keyword_results=kw_results,
         semantic_results=sem_results,
-        limit=top_k,
+        limit=cand_limit,
         rrf_k=config.HYBRID_RRF_K,
-        filter_weak_matches=True,
+        filter_weak_matches=False,
     )
     types = {item.get("match_type") for item in fused}
     if "hybrid" in types or ("keyword" in types and "semantic" in types):
@@ -903,6 +949,8 @@ def _retrieve_passages(
     *,
     use_ai: bool,
     workspace: Optional[str] = None,
+    analysis: Optional[dict[str, Any]] = None,
+    expanded_terms: Optional[list[str]] = None,
 ) -> tuple[
     list[dict[str, Any]],
     bool,
@@ -911,15 +959,16 @@ def _retrieve_passages(
     list[dict[str, Any]],
     str,
     Optional[str],
+    list[dict[str, Any]],
 ]:
-    """Retrieve strictly scoped knowledge-base passages across PDF and Word docs."""
+    """Retrieve, rerank, deduplicate, and scope-lock passages across PDF & Word docs."""
     docs = db.list_documents(workspace=workspace)
     docs_by_id = {int(d["id"]): d for d in docs}
     scoped_doc_id = requested_document_id
     ambiguous_docs: list[dict[str, Any]] = []
 
     if scoped_doc_id is not None and int(scoped_doc_id) not in docs_by_id and workspace is not None:
-        return [], False, scoped_doc_id, None, [], "forbidden", None
+        return [], False, scoped_doc_id, None, [], "forbidden", None, []
 
     if scoped_doc_id is None:
         inferred_id, matched_ambiguous = infer_document_scope_from_query(cleaned_query, docs)
@@ -930,7 +979,7 @@ def _retrieve_passages(
                 {"id": int(d["id"]), "filename": str(d["filename"])}
                 for d in matched_ambiguous
             ]
-            return [], False, None, None, ambiguous_docs, "ambiguous", None
+            return [], False, None, None, ambiguous_docs, "ambiguous", None, []
 
     scoped_filename = (
         str(docs_by_id[int(scoped_doc_id)]["filename"])
@@ -942,15 +991,27 @@ def _retrieve_passages(
         if scoped_filename
         else cleaned_query
     )
+    q_analysis = analysis or analyze_question(search_query, amharic_answer_mode=config.AMHARIC_ANSWER_MODE)
+    exp_terms = (
+        expanded_terms
+        if expanded_terms is not None
+        else (expand_query_deterministic(search_query, q_analysis) if (use_ai and config.ENABLE_QUERY_EXPANSION) else [])
+    )
 
     def _run_search(doc_id: Optional[int]) -> tuple[list[dict[str, Any]], str, Optional[str]]:
         if use_ai and config.is_hybrid_search_enabled():
-            return _run_hybrid_retrieval(search_query, top_k, doc_id, workspace=workspace)
+            return _run_hybrid_retrieval(
+                search_query,
+                top_k,
+                doc_id,
+                workspace=workspace,
+                expanded_terms=exp_terms,
+            )
         kw_hits = db.search_chunks_keyword(
             query=search_query,
-            limit=top_k,
+            limit=max(top_k, int(config.RETRIEVAL_TOP_K)) if use_ai else top_k,
             document_id=doc_id,
-            filter_weak_matches=use_ai,
+            filter_weak_matches=not use_ai,
             workspace=workspace,
         )
         for item in kw_hits:
@@ -960,6 +1021,22 @@ def _retrieve_passages(
 
     # Never silently widen an explicit or uniquely inferred file scope to all documents.
     results, retrieval_mode, retrieval_warning = _run_search(scoped_doc_id)
+
+    if use_ai and results and config.ENABLE_RERANKING:
+        results = rerank_candidates(
+            results,
+            query=search_query,
+            analysis=q_analysis,
+            expanded_terms=exp_terms,
+            top_k=max(top_k, int(config.RERANK_TOP_K)),
+        )
+        results = expand_neighbor_passages(
+            results[: max(top_k, config.AI_MAX_CONTEXT_PASSAGES)],
+            fetch_by_ids=lambda ids: db.get_chunks_by_ids(ids, workspace=workspace),
+            max_total=max(top_k, config.AI_MAX_CONTEXT_PASSAGES),
+        )
+    elif use_ai and results:
+        results = results[:top_k]
 
     used_fallback_context = False
     if use_ai and not results and _allows_fallback_context(cleaned_query):
@@ -976,6 +1053,11 @@ def _retrieve_passages(
         if used_fallback_context:
             retrieval_mode = "fallback"
 
+    # Keep only the final context/display slice (do not dump excess weak chunks).
+    if use_ai and len(results) > max(top_k, config.AI_MAX_CONTEXT_PASSAGES):
+        results = results[: max(top_k, config.AI_MAX_CONTEXT_PASSAGES)]
+
+    conflicts = detect_conflicting_versions(results) if scoped_doc_id is None else []
     results = ai_service.attach_source_ids(results)
     return (
         results,
@@ -985,7 +1067,45 @@ def _retrieve_passages(
         ambiguous_docs,
         retrieval_mode,
         retrieval_warning,
+        conflicts,
     )
+
+
+def _build_debug_info(
+    *,
+    analysis: dict[str, Any],
+    dep_info: dict[str, Any],
+    expanded_terms: list[str],
+    results: list[dict[str, Any]],
+    conflicts: list[dict[str, Any]],
+    usage: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
+    return {
+        "language": analysis.get("language"),
+        "response_language": analysis.get("response_language"),
+        "intents": analysis.get("intents"),
+        "clause_numbers": analysis.get("clause_numbers"),
+        "dependency": dep_info.get("dependency"),
+        "used_history": dep_info.get("use_history"),
+        "retrieval_query": dep_info.get("retrieval_query"),
+        "expanded_terms": expanded_terms,
+        "conflicting_versions": conflicts,
+        "candidates": [
+            {
+                "source_id": r.get("source_id"),
+                "chunk_id": r.get("chunk_id"),
+                "filename": r.get("filename"),
+                "page_number": r.get("page_number"),
+                "clause_number": r.get("clause_number"),
+                "match_type": r.get("match_type"),
+                "semantic_score": r.get("semantic_score"),
+                "rerank_score": r.get("rerank_score"),
+                "rerank_breakdown": r.get("rerank_breakdown"),
+            }
+            for r in results
+        ],
+        "usage": usage,
+    }
 
 
 @app.post("/search")
@@ -993,7 +1113,7 @@ def search(
     payload: SearchRequest,
     user: dict[str, Any] = Depends(get_current_user),
 ) -> dict[str, Any]:
-    """Search indexed document chunks and return ranked highlighted passages."""
+    """Unified RAG & keyword search endpoint."""
     cleaned_query = payload.query.strip()
     if not cleaned_query:
         raise HTTPException(
@@ -1004,16 +1124,21 @@ def search(
     ws = _scope_workspace(user)
     top_k = payload.limit if payload.limit is not None else config.SEARCH_TOP_K
     use_ai = payload.use_ai if payload.use_ai is not None else config.is_ai_mode()
-    history_dicts = (
-        [msg.model_dump() for msg in payload.history]
-        if payload.history
-        else None
+    history_dicts = [msg.model_dump() for msg in payload.history] if payload.history else None
+
+    dep_info = (
+        classify_conversation_dependency(cleaned_query, history_dicts)
+        if use_ai
+        else {"dependency": "independent", "use_history": False, "retrieval_query": cleaned_query, "relevant_history": []}
     )
-    retrieval_query = (
-        ai_service.rewrite_followup_query(cleaned_query, history_dicts)
-        if use_ai and history_dicts
-        else cleaned_query
+    retrieval_query = str(dep_info["retrieval_query"])
+    analysis = analyze_question(retrieval_query, amharic_answer_mode=config.AMHARIC_ANSWER_MODE)
+    expanded_terms = (
+        expand_query_deterministic(retrieval_query, analysis)
+        if (use_ai and config.ENABLE_QUERY_EXPANSION)
+        else []
     )
+
     (
         results,
         used_fallback_context,
@@ -1022,12 +1147,15 @@ def search(
         ambiguous_docs,
         retrieval_mode,
         retrieval_warning,
+        conflicts,
     ) = _retrieve_passages(
         cleaned_query=retrieval_query,
         top_k=top_k,
         requested_document_id=payload.document_id,
         use_ai=use_ai,
         workspace=ws,
+        analysis=analysis,
+        expanded_terms=expanded_terms,
     )
 
     if ambiguous_docs:
@@ -1041,6 +1169,7 @@ def search(
             "ambiguous_documents": ambiguous_docs,
             "query": cleaned_query,
             "answer_source": "clarification" if use_ai else None,
+            "status": "ambiguous",
             "answer": msg if use_ai else None,
             "ai_error": None,
             "used_fallback_context": False,
@@ -1054,12 +1183,24 @@ def search(
             used_fallback_context=used_fallback_context,
             scoped=scoped_doc_id is not None,
             history=history_dicts,
+            dependency_info=dep_info,
         )
         response["retrieval_mode"] = retrieval_mode
         response["retrieval_warning"] = retrieval_warning
         response["scoped_document_id"] = scoped_doc_id
         response["scoped_filename"] = scoped_filename
         response["ambiguous_documents"] = []
+        if conflicts:
+            response["conflicting_versions"] = conflicts
+        if config.ENABLE_RAG_DEBUG:
+            response["debug"] = _build_debug_info(
+                analysis=analysis,
+                dep_info=dep_info,
+                expanded_terms=expanded_terms,
+                results=results,
+                conflicts=conflicts,
+                usage=response.get("usage"),
+            )
         return response
 
     return {
@@ -1090,7 +1231,7 @@ def chat_stream(
     payload: SearchRequest,
     user: dict[str, Any] = Depends(get_current_user),
 ) -> StreamingResponse:
-    """Stream RAG answer tokens as NDJSON right after returning retrieved sources."""
+    """Stream validated RAG answer events as NDJSON using the unified pipeline."""
     cleaned_query = payload.query.strip()
     if not cleaned_query:
         raise HTTPException(
@@ -1099,11 +1240,7 @@ def chat_stream(
         )
 
     ws = _scope_workspace(user)
-    history_dicts = (
-        [msg.model_dump() for msg in payload.history]
-        if payload.history
-        else None
-    )
+    history_dicts = [msg.model_dump() for msg in payload.history] if payload.history else None
     conv_id = payload.conversation_id
     if conv_id is not None:
         existing_conv = db.get_conversation_with_messages(conv_id, workspace=ws)
@@ -1117,10 +1254,17 @@ def chat_stream(
 
     top_k = payload.limit if payload.limit is not None else config.SEARCH_TOP_K
     use_ai = payload.use_ai if payload.use_ai is not None else config.is_ai_mode()
-    retrieval_query = (
-        ai_service.rewrite_followup_query(cleaned_query, history_dicts)
-        if use_ai and history_dicts
-        else cleaned_query
+    dep_info = (
+        classify_conversation_dependency(cleaned_query, history_dicts)
+        if use_ai
+        else {"dependency": "independent", "use_history": False, "retrieval_query": cleaned_query, "relevant_history": []}
+    )
+    retrieval_query = str(dep_info["retrieval_query"])
+    analysis = analyze_question(retrieval_query, amharic_answer_mode=config.AMHARIC_ANSWER_MODE)
+    expanded_terms = (
+        expand_query_deterministic(retrieval_query, analysis)
+        if (use_ai and config.ENABLE_QUERY_EXPANSION)
+        else []
     )
     (
         results,
@@ -1130,49 +1274,54 @@ def chat_stream(
         ambiguous_docs,
         retrieval_mode,
         retrieval_warning,
+        conflicts,
     ) = _retrieve_passages(
         cleaned_query=retrieval_query,
         top_k=top_k,
         requested_document_id=payload.document_id,
         use_ai=use_ai,
         workspace=ws,
+        analysis=analysis,
+        expanded_terms=expanded_terms,
     )
 
     def _event_stream() -> Iterator[str]:
-        direct_answer = (
-            fact_extractor.try_direct_contact_answer(cleaned_query, results)
-            if use_ai and results
-            else None
-        )
-        use_extractive = use_ai and direct_answer is None and not config.ENABLE_LLM_ANSWERS
+        use_extractive = use_ai and not config.ENABLE_LLM_ANSWERS
         if ambiguous_docs:
             answer_source = "clarification"
-        elif direct_answer is not None:
-            answer_source = "direct"
         elif use_extractive:
             answer_source = "extractive"
-        elif use_ai:
+        elif use_ai and results:
             answer_source = "ollama"
+        elif use_ai:
+            answer_source = "retrieval_empty"
         else:
             answer_source = "keyword"
 
-        yield _ndjson_line(
-            {
-                "type": "meta",
-                "mode": "ai" if use_ai else "keyword",
-                "retrieval_mode": retrieval_mode,
-                "retrieval_warning": retrieval_warning,
-                "scoped_document_id": scoped_doc_id,
-                "scoped_filename": scoped_filename,
-                "ambiguous_documents": ambiguous_docs,
-                "query": cleaned_query,
-                "model": config.OLLAMA_MODEL if (use_ai and config.ENABLE_LLM_ANSWERS) else None,
-                "answer_source": answer_source,
-                "used_fallback_context": used_fallback_context,
-                "conversation_id": conv_id,
-                "results": results,
-            }
-        )
+        meta_payload: dict[str, Any] = {
+            "type": "meta",
+            "mode": "ai" if use_ai else "keyword",
+            "retrieval_mode": retrieval_mode,
+            "retrieval_warning": retrieval_warning,
+            "scoped_document_id": scoped_doc_id,
+            "scoped_filename": scoped_filename,
+            "ambiguous_documents": ambiguous_docs,
+            "query": cleaned_query,
+            "model": config.OLLAMA_MODEL if (use_ai and config.ENABLE_LLM_ANSWERS) else None,
+            "answer_source": answer_source,
+            "used_fallback_context": used_fallback_context,
+            "conversation_id": conv_id,
+            "results": results,
+        }
+        if config.ENABLE_RAG_DEBUG:
+            meta_payload["debug"] = _build_debug_info(
+                analysis=analysis,
+                dep_info=dep_info,
+                expanded_terms=expanded_terms,
+                results=results,
+                conflicts=conflicts,
+            )
+        yield _ndjson_line(meta_payload)
 
         collected_tokens: list[str] = []
         stream_err: Optional[str] = None
@@ -1183,13 +1332,7 @@ def chat_stream(
             collected_tokens.append(clarify)
             yield _ndjson_line({"type": "token", "text": clarify})
             if conv_id is not None:
-                db.append_message(
-                    conv_id,
-                    "assistant",
-                    clarify,
-                    mode="ai" if use_ai else "keyword",
-                    sources=[],
-                )
+                db.append_message(conv_id, "assistant", clarify, mode="ai" if use_ai else "keyword", sources=[])
             yield _ndjson_line({"type": "done", "usage": None})
             return
 
@@ -1197,30 +1340,17 @@ def chat_stream(
             kw_summary = (
                 f"Found {len(results)} matching {'passage' if len(results) == 1 else 'passages'}."
                 if results
-                else ai_service.build_no_match_message(
-                    cleaned_query, scoped=scoped_doc_id is not None
-                )
+                else ai_service.build_no_match_message(cleaned_query, scoped=scoped_doc_id is not None)
             )
             if conv_id is not None:
-                db.append_message(
-                    conv_id,
-                    "assistant",
-                    kw_summary,
-                    mode="keyword",
-                    sources=results,
-                )
+                db.append_message(conv_id, "assistant", kw_summary, mode="keyword", sources=results)
             yield _ndjson_line({"type": "done", "usage": None})
             return
 
         if not results:
-            no_match = ai_service.build_no_match_message(
-                cleaned_query, scoped=scoped_doc_id is not None
-            )
+            no_match = ai_service.build_no_match_message(cleaned_query, scoped=scoped_doc_id is not None)
             collected_tokens.append(no_match)
             yield _ndjson_line({"type": "token", "text": no_match})
-        elif direct_answer is not None:
-            collected_tokens.append(direct_answer)
-            yield _ndjson_line({"type": "token", "text": direct_answer})
         elif use_extractive:
             extractive = ai_service.build_extractive_answer(
                 cleaned_query, results, scoped=scoped_doc_id is not None
@@ -1233,18 +1363,15 @@ def chat_stream(
                     query=cleaned_query,
                     passages=results,
                     history=history_dicts,
+                    dependency_info=dep_info,
                 ):
                     if event["type"] == "token":
                         collected_tokens.append(str(event["text"]))
                         yield _ndjson_line({"type": "token", "text": str(event["text"])})
                     elif event["type"] == "usage":
-                        usage_meta = {
-                            k: v for k, v in event.items() if k != "type"
-                        }
+                        usage_meta = {k: v for k, v in event.items() if k != "type"}
                         if usage_meta.get("incomplete"):
-                            stream_err = (
-                                "Response was incomplete (stopped early or reached length limit)."
-                            )
+                            stream_err = "Response was incomplete (stopped early or reached length limit)."
                             yield _ndjson_line({"type": "error", "error": stream_err})
             except ai_service.OllamaError as exc:
                 stream_err = str(exc)
@@ -1264,7 +1391,11 @@ def chat_stream(
                 final_text,
                 mode="ai",
                 sources=results,
-                ai_error=stream_err,
+                ai_error=stream_err or (
+                    usage_meta.get("validation_reason")
+                    if usage_meta and usage_meta.get("withheld")
+                    else None
+                ),
             )
 
         yield _ndjson_line({"type": "done", "usage": usage_meta})

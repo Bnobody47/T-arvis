@@ -461,9 +461,11 @@ def test_ollama_ai_mode_answer_fallback_and_no_match(
         return _FakeResponse(
             200,
             {
+                "done": True,
+                "done_reason": "stop",
                 "message": {
-                    "content": "Full-time employees get 16 days of annual leave per year [HR_Policy.pdf, Page 1]."
-                }
+                    "content": '{"answer":"Full-time employees get 16 days of annual leave per year.","sources":["S1"],"status":"answered"}'
+                },
             },
         )
 
@@ -482,14 +484,16 @@ def test_ollama_ai_mode_answer_fallback_and_no_match(
     assert resp.status_code == 200
     data = resp.json()
     assert data["mode"] == "ai"
+    assert data["answer_source"] == "ollama"
     assert data["ai_error"] is None
     assert "16 days" in data["answer"]
-    assert "[HR_Policy.pdf, Page 1]" in data["answer"]
+    assert "[S1]" in data["answer"]
     assert len(data["results"]) == 1
     assert captured["url"].endswith("/api/chat")
     assert captured["json"]["model"] == config.OLLAMA_MODEL
+    # Independent question receives ZERO prior conversation history.
     roles = [m["role"] for m in captured["json"]["messages"]]
-    assert roles == ["system", "user", "assistant", "user"]
+    assert roles == ["system", "user"]
 
     # 2. When FTS finds 0 literal matches on a CV/header query in AI mode,
     #    fallback retrieval pulls matching contact/opening excerpts (e.g. phone/email)
@@ -514,7 +518,21 @@ def test_ollama_ai_mode_answer_fallback_and_no_match(
     assert kw_strict.status_code == 200
     assert kw_strict.json()["results"] == []
 
-    # AI mode uses regex fallback + instant direct extractor for phone/email
+    # AI mode uses regex fallback + LLM composition with contact hints (no hardcoded bypass)
+    monkeypatch.setattr(
+        httpx,
+        "post",
+        lambda *_a, **_kw: _FakeResponse(
+            200,
+            {
+                "done": True,
+                "done_reason": "stop",
+                "message": {
+                    "content": '{"answer":"The phone number is +251 911223344.","sources":["S1"],"status":"answered"}'
+                },
+            },
+        ),
+    )
     fb_resp = client.post(
         "/search",
         json={"query": "what is the phone number", "document_id": cv_doc_id, "use_ai": True},
@@ -522,16 +540,18 @@ def test_ollama_ai_mode_answer_fallback_and_no_match(
     assert fb_resp.status_code == 200
     fb_data = fb_resp.json()
     assert fb_data["mode"] == "ai"
-    assert fb_data["answer_source"] == "direct"
+    assert fb_data["answer_source"] == "ollama"
     assert fb_data["used_fallback_context"] is True
-    assert "The phone number is +251 911223344" in fb_data["answer"]
+    assert "+251 911223344" in fb_data["answer"]
     assert any("+251 911223344" in r["content"] for r in fb_data["results"])
 
-    # Email fallback also finds page 2
+    # Offline extractive mode (ENABLE_LLM_ANSWERS=false) still answers contact directly
+    monkeypatch.setattr(config, "ENABLE_LLM_ANSWERS", False)
     email_resp = client.post(
         "/search",
         json={"query": "what is the email", "document_id": cv_doc_id, "use_ai": True},
     )
+    monkeypatch.setattr(config, "ENABLE_LLM_ANSWERS", True)
     assert email_resp.status_code == 200
     assert email_resp.json()["answer_source"] == "direct"
     assert email_resp.json()["used_fallback_context"] is True
@@ -637,6 +657,7 @@ def test_chat_stream_ndjson_events_and_speed_options(
             yield json.dumps({"message": {"content": "16 days."}, "done": False})
             yield json.dumps({"done": True})
 
+    monkeypatch.setattr(config, "ENABLE_RESPONSE_VALIDATION", False)
     monkeypatch.setattr(httpx, "stream", _FakeStreamCtx)
 
     # AI streaming emits meta -> token -> token -> done
@@ -734,7 +755,7 @@ def test_fact_extractor_natural_answers_guards_and_history_filter() -> None:
 
     # Unhelpful 'not found' or refusal assistant turns are stripped from Ollama history,
     # and contact hints are only injected when the question actually involves contact info.
-    _url, body = ai_service._build_chat_request(
+    _url, body, _lang, _hqs = ai_service._build_chat_request(
         "what about his projects?",
         cv_passages,
         history=[
@@ -748,8 +769,8 @@ def test_fact_extractor_natural_answers_guards_and_history_filter() -> None:
     assert body["messages"][2]["content"] == "His name is Beamlak Adane."
     assert "Key contact facts detected" not in body["messages"][-1]["content"]
 
-    _url, contact_body = ai_service._build_chat_request(
-        "what is his name and projects?",
+    _url, contact_body, _lang, _hqs = ai_service._build_chat_request(
+        "what is his phone and email?",
         cv_passages,
     )
     assert "Key contact facts detected" in contact_body["messages"][-1]["content"]
@@ -758,7 +779,7 @@ def test_fact_extractor_natural_answers_guards_and_history_filter() -> None:
     # Tax IDs (TIN) must not be mislabeled as phone numbers, and "between whom" queries
     # must not inject contact hints.
     assert fact_extractor._extract_phones("ስልክቁጥር0913-417831 የግብርከፋይመለያቁጥር0078809552") == ["0913-417831"]
-    _url, party_body = ai_service._build_chat_request(
+    _url, party_body, _lang, _hqs = ai_service._build_chat_request(
         "የመሣሪያ ኪራይ ውሉ በማን እና በማን መካከል ነው?",
         [{"filename": "Contract.pdf", "page_number": 1, "chunk_index": 0, "content": "ስልክ 0913-417831"}],
     )
@@ -807,28 +828,34 @@ def test_fact_extractor_natural_answers_guards_and_history_filter() -> None:
     try:
         config.OLLAMA_MODEL = "qwen3:4b"
         config.AMHARIC_ANSWER_MODE = "auto"
-        _url, am_body = ai_service._build_chat_request(
+        _url, am_body, am_lang, _hqs = ai_service._build_chat_request(
             "can you answer in amaharic",
             cv_passages,
             history=prior_hist,
         )
+        assert am_lang == "am"
         assert [m["role"] for m in am_body["messages"]] == ["system", "user"]
-        assert "መልስ (በአማርኛ ብቻ):" in am_body["messages"][-1]["content"]
+        assert "Response language: Amharic" in am_body["messages"][-1]["content"]
         assert "የአከራዩ ግዴታዎች ምንድን ናቸው?" in am_body["messages"][-1]["content"]
-        assert am_body["options"]["repeat_penalty"] >= 1.1
-        assert am_body["options"]["num_predict"] >= 420
+        assert am_body["options"]["repeat_penalty"] >= 1.05
+        assert am_body["options"]["num_predict"] >= 512
         assert am_body["think"] is False
 
-        # Small model (e.g. gemma2:2b) in auto mode answers Amharic queries in clear English
-        # so replies stay accurate instead of looping in broken Amharic.
+        # Auto respects the question language regardless of model family.
         config.OLLAMA_MODEL = "gemma2:2b"
-        _url, en_body = ai_service._build_chat_request(
+        _, small, small_lang, _ = ai_service._build_chat_request("የአከራዩ ግዴታዎች ምንድን ናቸው?", cv_passages)
+        assert small_lang == "am"
+        assert "Response language: Amharic" in small["messages"][-1]["content"]
+        assert "format" in small
+        # The explicit language override is still available.
+        config.AMHARIC_ANSWER_MODE = "english"
+        _url, en_body, en_lang, _ = ai_service._build_chat_request(
             "የአከራዩ ግዴታዎች ምንድን ናቸው?",
             cv_passages,
         )
-        assert "Clear English answer:" in en_body["messages"][-1]["content"]
-        assert en_body["options"]["repeat_penalty"] >= 1.1
-        assert en_body["options"]["num_predict"] >= 360
+        assert en_lang == "en"
+        assert "Response language: Clear English" in en_body["messages"][-1]["content"]
+        assert en_body["options"]["repeat_penalty"] >= 1.05
         assert "think" not in en_body
     finally:
         config.OLLAMA_MODEL = old_model
@@ -1225,19 +1252,21 @@ def test_amharic_and_mixed_english_amharic_pipeline(
     am_email_ans = fact_extractor.try_direct_contact_answer("ኢሜይሉ", am_cv_passages)
     assert am_email_ans == "ኢሜይሉ beamlak@example.com ነው [Workers_AM.docx, Page 1]።"
 
-    # Mixed English + Amharic contact query works too
+    # Mixed English + Amharic contact query routes through offline direct extractor when LLM off
+    monkeypatch.setattr(config, "ENABLE_LLM_ANSWERS", False)
     api_am_contact = client.post(
         "/search",
         json={"query": "ስሙ እና ስልክ ቁጥሩ", "use_ai": True},
     )
+    monkeypatch.setattr(config, "ENABLE_LLM_ANSWERS", True)
     assert api_am_contact.status_code == 200
     assert api_am_contact.json()["answer_source"] == "direct"
     assert "በአምላክ አዳነ" in api_am_contact.json()["answer"]
     assert "+251 940819290" in api_am_contact.json()["answer"]
 
-    # Ensure unhelpful Amharic replies are stripped from Ollama history
-    _url, body = ai_service._build_chat_request(
-        "ቀጣይ ጥያቄ",
+    # Ensure unhelpful Amharic replies are stripped from Ollama history on follow-ups
+    _url, body, _lang, _hqs = ai_service._build_chat_request(
+        "ስለ እሱ ቀጣይ ጥያቄ",
         am_cv_passages,
         history=[
             {"role": "user", "content": "ኢሜይል?"},
@@ -1358,6 +1387,7 @@ def test_batch1_headers_headings_rewrite_rrf_and_conversations(
             yield json.dumps({"message": {"content": "16 days [Policy.pdf, Page 1]."}, "done": False})
             yield json.dumps({"done": True})
 
+    monkeypatch.setattr(config, "ENABLE_RESPONSE_VALIDATION", False)
     monkeypatch.setattr(httpx, "stream", _FakeStreamCtx)
 
     s1 = client.post(
@@ -1633,6 +1663,7 @@ def test_phase2_and_phase3_citations_privacy_auth_jobs_docx_and_summary(
                 "eval_count": 220,
             }
 
+    monkeypatch.setattr(config, "ENABLE_RESPONSE_VALIDATION", False)
     monkeypatch.setattr(httpx, "post", lambda *_a, **_kw: _FakeTruncResp())
     ans, usage = ai_service.generate_answer_with_meta("q", passages)
     assert ans == "Partial answer"
@@ -1651,6 +1682,7 @@ def test_phase2_and_phase3_citations_privacy_auth_jobs_docx_and_summary(
     assert events[-1]["type"] == "usage"
     assert events[-1]["incomplete"] is True
     assert events[-1]["done_reason"] == "interrupted"
+    monkeypatch.setattr(config, "ENABLE_RESPONSE_VALIDATION", True)
 
     # 4. Phase 3: Privacy — messages.sources never stores full text; deleted doc returns empty text
     secret_bytes = _build_pdf_bytes(["TOP SECRET PROJECT OMEGA budget is 999 million."])
@@ -1804,3 +1836,217 @@ def test_phase2_and_phase3_citations_privacy_auth_jobs_docx_and_summary(
 
     # Alice sees her own doc
     assert len(client.get("/documents", headers=alice_hdr).json()["documents"]) == 1
+
+
+def test_rag_pipeline_generalization_nlp_reranker_metadata_and_compat(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify NO hardcoded bypasses, reusable Amharic NLP, metadata, reranking & compatibility."""
+    import amharic_nlp
+    import amharic_qa
+    import query_engine
+    import reranker
+
+    # 1. Confirm document-specific bypass functions were removed from amharic_qa.
+    assert not hasattr(amharic_qa, "direct_answer")
+    assert not hasattr(amharic_qa, "topic")
+    assert not hasattr(amharic_qa, "supplement")
+
+    # 2. Amharic normalization folds spelling variants while keeping opposing roles & negation intact!
+    assert amharic_nlp.normalize_ethiopic_orthography("ሥራ") == amharic_nlp.normalize_ethiopic_orthography("ስራ")
+    assert amharic_nlp.normalize_ethiopic_orthography("መሣሪያ") == amharic_nlp.normalize_ethiopic_orthography("መሳሪያ")
+    assert amharic_nlp.normalize_ethiopic_orthography("አንቀፅ") == amharic_nlp.normalize_ethiopic_orthography("አንቀጽ")
+    assert amharic_nlp.normalize_ethiopic_orthography("ኃላፊነት") == amharic_nlp.normalize_ethiopic_orthography("ሀላፊነት")
+    assert amharic_nlp.normalize_ethiopic_orthography("ስዓት") == amharic_nlp.normalize_ethiopic_orthography("ሰዓት")
+    assert amharic_nlp.ethiopic_numerals_to_ascii("፳፬") == "24"
+    # Opposing roles MUST stay distinct!
+    assert amharic_nlp.normalize_ethiopic_orthography("አከራይ") != amharic_nlp.normalize_ethiopic_orthography("ተከራይ")
+    assert "አከራይ" not in amharic_nlp.amharic_stem_variants("ተከራይ")
+    assert "ተከራይ" not in amharic_nlp.amharic_stem_variants("አከራይ")
+    assert amharic_nlp.has_negation("ካልፈጸመ") is True
+    assert amharic_nlp.has_negation("የማይፈጽሙ") is True
+
+    # 3. Conversation dependency detection isolates independent questions cleanly!
+    hist = [
+        {"role": "user", "content": "የመሣሪያው የአንድ ሰዓት ኪራይ ዋጋ ስንት ብር ነው?"},
+        {"role": "assistant", "content": "የአንድ ሰዓት ኪራይ ዋጋ አልተሞላም።"},
+    ]
+    indep = query_engine.classify_conversation_dependency("በአንቀጽ 3.5 ላይ ምን ተገልጿል?", hist)
+    assert indep["dependency"] == "independent"
+    assert indep["use_history"] is False
+    assert indep["relevant_history"] == []
+
+    followup = query_engine.classify_conversation_dependency(
+        "በስንት ሰዓት ውስጥ?",
+        [
+            {"role": "user", "content": "የጥገና ኃላፊነቱ የማን ነው?"},
+            {"role": "assistant", "content": "የጥገና ኃላፊነቱ የአከራዩ ነው።"},
+        ],
+    )
+    assert followup["dependency"] == "followup"
+    assert followup["use_history"] is True
+    assert "የጥገና" in followup["retrieval_query"]
+
+    # 4. Upload synthetic unseen contract with SWAPPED roles/prices/clauses & verify chunk metadata.
+    xml = (
+        "<w:p><w:r><w:t>አንቀፅ 2 የኪራይ ዋጋ</w:t></w:r></w:p>"
+        "<w:p><w:r><w:t>2.1 የአንድ ሰዓት ዋጋ 3,200 ብር ነው።</w:t></w:r></w:p>"
+        "<w:p><w:r><w:t>አንቀፅ 4 የጥገና ግዴታ</w:t></w:r></w:p>"
+        "<w:p><w:r><w:t>4.1 ማሽን በስራ ላይ ቢበላሽ የማሰራት ኃላፊነት የተከራይ ነው።</w:t></w:r></w:p>"
+        "<w:p><w:r><w:t>4.2 ተከራዩ ክፍያ ካልፈጸመ አከራይ ውሉን የማፍረስ መብት አለው።</w:t></w:r></w:p>"
+    )
+    up = client.post("/upload", files={"file": ("Synthetic_Contract.docx", _build_docx_bytes(xml))})
+    assert up.status_code == 201
+    did = up.json()["document"]["id"]
+    stored = db.get_all_chunks_for_document(did)
+    assert len(stored) >= 1
+    assert stored[0]["original_text"] is not None
+    assert stored[0]["normalized_text"] is not None
+    assert stored[0]["language"] == "am"
+
+    # Normal Amharic question MUST call Ollama (answer_source == "ollama"), never hardcoded shortcut!
+    monkeypatch.setattr(config, "OLLAMA_MODEL", "qwen3:4b")
+    monkeypatch.setattr(config, "AMHARIC_ANSWER_MODE", "auto")
+    called = []
+
+    def _fake_qwen(url, json, timeout):
+        called.append(json)
+        return httpx.Response(200, request=httpx.Request("POST", url), json={
+            "done": True, "done_reason": "stop",
+            "message": {"content": '{"answer":"የጥገና ኃላፊነቱ የተከራይ ነው።","sources":["S1"],"status":"answered"}'},
+        })
+
+    monkeypatch.setattr(httpx, "post", _fake_qwen)
+    res = client.post(
+        "/search",
+        json={"query": "የተከራየው መሣሪያ ቢበላሽ የጥገና ኃላፊነቱ የማን ነው?", "document_id": did, "use_ai": True},
+    ).json()
+    assert len(called) == 1
+    assert res["answer_source"] == "ollama"
+    assert "የተከራይ" in res["answer"]
+
+    # 5. Reranker boosts exact clause match & detects conflicting versions.
+    ranked = reranker.rerank_candidates(
+        [
+            {"chunk_id": 1, "document_id": 1, "filename": "C_v1.pdf", "page_number": 1, "clause_number": "3.2", "content": "3.2 ነዳጅ ጌጅ አለበት።", "semantic_score": 0.7},
+            {"chunk_id": 2, "document_id": 1, "filename": "C_v1.pdf", "page_number": 1, "clause_number": "3.5", "content": "3.5 አከራይ በ24 ሰዓት ያስጠግናል።", "semantic_score": 0.65},
+        ],
+        query="በአንቀጽ 3.5 ላይ ምን ተገልጿል?",
+        analysis=query_engine.analyze_question("በአንቀጽ 3.5 ላይ ምን ተገልጿል?"),
+    )
+    assert ranked[0]["clause_number"] == "3.5"
+    conflicts = reranker.detect_conflicting_versions([
+        {"document_id": 1, "filename": "Contract_v1.pdf"},
+        {"document_id": 2, "filename": "Contract_v2.pdf"},
+    ])
+    assert len(conflicts) == 1
+
+    # 6. Embedding model compatibility mismatch detection prevents silent cross-model mixing.
+    monkeypatch.setattr(config, "EMBEDDING_DIM", 4)
+    first_chunk_id = stored[0]["chunk_id"]
+    db.save_chunk_embeddings([(first_chunk_id, [1.0, 0.0, 0.0, 0.0])], model_name="old-embed")
+    compat = db.get_embedding_compatibility("bge-m3", expected_dim=1024)
+    assert compat["has_mismatch"] is True
+    assert compat["active_embedded_chunks"] == 0
+    assert compat["incompatible_models"][0]["model_name"] == "old-embed"
+
+
+@pytest.mark.parametrize("bad_reply,reason", [
+    ("<think>private draft</think>", "stop"),
+    ('{"answer":"ዋጋው 25 ብር ነው።","sources":["S1"],"status":"answered"}', "length"),
+    ('{"answer":"Okay, let us analyze this ዋጋ","sources":["S1"],"status":"answered"}', "stop"),
+    ('{"answer":"ዋጋው 25 ብር ነው።","sources":["S99"],"status":"answered"}', "stop"),
+    ('{"answer":"ዋጋው 99 ብር ነው።","sources":["S1"],"status":"answered"}', "stop"),
+])
+def test_amharic_reject_before_display_and_save(client, monkeypatch, bad_reply, reason):
+    monkeypatch.setattr(config, "OLLAMA_MODEL", "qwen3:4b")
+    monkeypatch.setattr(config, "AMHARIC_ANSWER_MODE", "auto")
+    doc = _build_docx_bytes("<w:p><w:r><w:t>የውሃ ዋጋ 25 ብር ነው።</w:t></w:r></w:p>")
+    r = client.post("/upload", files={"file": ("prices.docx", doc)})
+    did = r.json()["document"]["id"]
+    conv = client.post("/conversations", json={"document_id": did}).json()["conversation"]["id"]
+    valid = '{"answer":"ዋጋው 25 ብር ነው።","sources":["S1"],"status":"answered"}'
+    attempts = []
+
+    def fake(url, json, timeout):
+        assert json["think"] is False and json["stream"] is False
+        assert json["format"]["properties"]["sources"]["items"]["enum"] == ["S1"]
+        assert "status" in json["format"]["properties"]
+        attempts.append(1)
+        retry = len(attempts) == 2
+        return httpx.Response(200, request=httpx.Request("POST", url), json={
+            "done": True, "done_reason": "stop" if retry else reason,
+            "message": {"thinking": "hidden", "content": valid if retry else bad_reply},
+        })
+
+    monkeypatch.setattr(httpx, "post", fake)
+    payload = {"query": "የውሃ ዋጋ ስንት ብር ነው?", "document_id": did,
+               "conversation_id": conv, "use_ai": True}
+    events = [json.loads(line) for line in client.post("/chat/stream", json=payload).text.splitlines()]
+    assert len(attempts) == 2
+    expected = "ዋጋው 25 ብር ነው። [S1]"
+    assert [e["text"] for e in events if e["type"] == "token"] == [expected]
+    assert client.get(f"/conversations/{conv}").json()["messages"][-1]["content"] == expected
+    withheld = client.post("/search", json=payload).json()
+    assert len(attempts) == 4
+    assert withheld["usage"]["withheld"] and withheld["status"] == "model_validation_failed"
+    assert "hidden" not in str(withheld) and bad_reply not in str(withheld)
+
+
+def test_amharic_abstention_budget_role_reversal_and_history(monkeypatch):
+    import amharic_qa
+
+    monkeypatch.setattr(config, "OLLAMA_MODEL", "qwen3:4b")
+    monkeypatch.setattr(config, "AMHARIC_ANSWER_MODE", "amharic")
+    monkeypatch.setattr(config, "OLLAMA_NUM_CTX", 1536)
+    monkeypatch.setattr(config, "AI_MAX_CONTEXT_PASSAGES", 2)
+    question = "የግዢ ዋጋው ስንት ነው?"
+    passages = [{"chunk_id": n, "content": "የኪራይ መረጃ " * 180} for n in (1, 2)]
+    calls = []
+
+    def fake(url, json, timeout):
+        assert json["format"]["properties"]["sources"]["items"]["enum"] == ["S1"]
+        assert "The user" not in str(json["messages"])
+        calls.append(1)
+        return httpx.Response(200, request=httpx.Request("POST", url), json={
+            "done": True, "done_reason": "stop",
+            "message": {"content": '{"answer":"","sources":[],"status":"insufficient_evidence"}'},
+        })
+
+    monkeypatch.setattr(httpx, "post", fake)
+    history = [{"role": "assistant", "content": "The user asked about ኪራይ."}]
+    data = ai_service.answer_with_ollama(question, passages, history=history)
+    assert calls == [1] and data["usage"]["no_evidence"]
+    assert data["status"] == "insufficient_evidence"
+    assert data["cited_chunk_ids"] == []
+
+    # Reject prompt echo, question echo, prior question echo, and role reversal
+    allowed = {"S1": "አንቀፅ 3.7 ማሽኑ ከተበላሸ የማሰራት ኃላፊነት የአከራይ ነው።"}
+    assert amharic_qa.validate(
+        '{"answer":"የሰነድ ጥቅሶች፡ ከላይ ባሉት ጥቅሶች ውስጥ ያለውን እውነታ ብቻ","sources":["S1"],"status":"answered"}',
+        allowed,
+    ) is None
+    assert amharic_qa.validate(
+        '{"answer":"ተከራዩ ክፍያውን ካልፈጸመ ምን ይሆናል?","sources":["S1"],"status":"answered"}',
+        allowed,
+        query="ተከራዩ ክፍያውን ካልፈጸመ ምን ይሆናል?",
+    ) is None
+    assert amharic_qa.validate(
+        '{"answer":"የመሣሪያው የአንድ ሰዓት ኪራይ ዋጋ ስንት ብር ነው?","sources":["S1"],"status":"answered"}',
+        allowed,
+        query="በአንቀጽ 3.5 ላይ ምን ተገልጿል?",
+        history_questions=["የመሣሪያው የአንድ ሰዓት ኪራይ ዋጋ ስንት ብር ነው?"],
+    ) is None
+    assert amharic_qa.validate(
+        '{"answer":"የማሰራት ኃላፊነቱ የተከራይ ነው።","sources":["S1"],"status":"answered"}',
+        allowed,
+        query="የማሰራት ኃላፊነቱ የማን ነው?",
+    ) is None
+    # Blank field status is accepted with valid citation & correct language
+    blank_res = amharic_qa.validate_structured_response(
+        '{"answer":"የአንድ ሰዓት ኪራይ ዋጋ አልተሞላም።","sources":["S1"],"status":"blank_field"}',
+        {"S1": "1 | Excavator | | "},
+        response_language="am",
+        query="የአንድ ሰዓት ኪራይ ዋጋ ስንት ብር ነው?",
+    )
+    assert blank_res["valid"] is True and blank_res["status"] == "blank_field"

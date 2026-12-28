@@ -36,6 +36,22 @@ function findMatchingSource(filename, pageNum, sources) {
   );
 }
 
+function formatSourceLabel(src, { long = false } = {}) {
+  if (!src) return "";
+  if (src.deleted) return "Removed document";
+  const pagePart = long ? `Page ${src.page_number}` : `p.${src.page_number}`;
+  const clausePart = src.clause_number
+    ? (long ? `Article ${src.clause_number}` : `Art. ${src.clause_number}`)
+    : src.article_number
+      ? (long ? `Article ${src.article_number}` : `Art. ${src.article_number}`)
+      : "";
+  return clausePart
+    ? `${src.filename} · ${pagePart} · ${clausePart}`
+    : `${src.filename} · ${pagePart}`;
+}
+
+export { formatSourceLabel };
+
 function renderInline(text, sources, onCitationClick, keyPrefix) {
   if (!text) return null;
   const nodes = [];
@@ -57,16 +73,14 @@ function renderInline(text, sources, onCitationClick, keyPrefix) {
       const matched = findSourceById(sid, sources);
       if (matched) {
         const isDeleted = Boolean(matched.deleted);
-        const label = isDeleted
-          ? "Removed document"
-          : `${matched.filename} · p.${matched.page_number}`;
+        const label = formatSourceLabel(matched, { long: false });
         if (!isDeleted && onCitationClick) {
           nodes.push(
             <button
               key={`${keyPrefix}-c-${tokenIdx++}`}
               type="button"
               className="inline-cite-pill"
-              title={`Jump to ${matched.filename}, Page ${matched.page_number}`}
+              title={`Jump to ${formatSourceLabel(matched, { long: true })}`}
               onClick={() => onCitationClick(matched)}
             >
               {label}

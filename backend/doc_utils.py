@@ -19,14 +19,15 @@ import tempfile
 import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
-from typing import Final
+from typing import Any, Final
 
-from config import CHUNK_OVERLAP, CHUNK_SIZE, MAX_FILE_SIZE_BYTES
+from config import CHUNK_OVERLAP, CHUNK_SIZE, DOCX_EXTRACTION_VERSION, MAX_FILE_SIZE_BYTES
 from pdf_utils import (
     EmptyPDFTextError,
     FileTooLargeError,
     InvalidPDFError,
     PDFProcessingError,
+    build_chunk_record,
     chunk_text,
     compute_sha256,
     extract_and_chunk_pdf,
@@ -427,15 +428,18 @@ def extract_and_chunk_docx_report(
         normalized = normalize_page_text(raw_page)
         if not normalized:
             continue
+        sec_title = heading_path[-1] if heading_path else None
         for chunk_index, content in enumerate(
             chunk_text(normalized, chunk_size=chunk_size, chunk_overlap=chunk_overlap)
         ):
             chunks.append(
-                {
-                    "page_number": page_number,
-                    "chunk_index": chunk_index,
-                    "content": content,
-                }
+                build_chunk_record(
+                    page_number=page_number,
+                    chunk_index=chunk_index,
+                    content=content,
+                    section_title=sec_title,
+                    extraction_version=DOCX_EXTRACTION_VERSION,
+                )
             )
 
     if not chunks:

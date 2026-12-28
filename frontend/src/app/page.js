@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import MarkdownMessage from "../components/MarkdownMessage";
+import MarkdownMessage, { formatSourceLabel } from "../components/MarkdownMessage";
 
 const API_BASE_URL = (
   process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000"
@@ -783,6 +783,8 @@ export default function HomePage() {
             let friendlyWarning = "";
             if (rawWarn === "embeddings_missing") {
               friendlyWarning = "Documents are not fully indexed yet — showing direct word matches.";
+            } else if (rawWarn === "embedding_model_mismatch") {
+              friendlyWarning = "Search index uses an older embedding model — update indexing in Documents.";
             } else if (rawWarn.startsWith("partial_embeddings")) {
               friendlyWarning = "Some documents are still being indexed — showing available matches.";
             } else if (rawWarn === "embedding_unavailable") {
@@ -1426,7 +1428,14 @@ export default function HomePage() {
                   );
                 }
 
-                const sources = Array.isArray(msg.sources) ? msg.sources : [];
+                const rawSources = Array.isArray(msg.sources) ? msg.sources : [];
+                const seenSrcKeys = new Set();
+                const sources = rawSources.filter((src) => {
+                  const dk = `${src.document_id ?? src.filename}:${src.page_number}:${src.clause_number ?? src.chunk_id}`;
+                  if (seenSrcKeys.has(dk)) return false;
+                  seenSrcKeys.add(dk);
+                  return true;
+                });
                 const sourcesOpen = openSourcesByMsg.has(msg.id);
                 const isLastAssistant = msgIndex === messages.length - 1;
 
@@ -1548,7 +1557,7 @@ export default function HomePage() {
                                     key={`${msg.id}-chip-${src.chunk_id}`}
                                     className="source-mini-chip"
                                   >
-                                    {src.filename} · p.{src.page_number}
+                                    {formatSourceLabel(src, { long: false })}
                                   </span>
                                 ))}
                               </span>
@@ -1590,6 +1599,14 @@ export default function HomePage() {
                                         <span className="page-badge">
                                           Page {src.page_number}
                                         </span>
+                                        {(src.clause_number || src.article_number) && (
+                                          <>
+                                            <span className="result-sep" aria-hidden="true">·</span>
+                                            <span className="page-badge">
+                                              Article {src.clause_number || src.article_number}
+                                            </span>
+                                          </>
+                                        )}
                                       </div>
                                     </header>
                                     <p className="source-passage">

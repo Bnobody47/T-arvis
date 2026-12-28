@@ -16,7 +16,12 @@ from typing import Any, Final
 
 import fitz  # PyMuPDF
 
-from config import CHUNK_OVERLAP, CHUNK_SIZE, MAX_FILE_SIZE_BYTES
+from amharic_nlp import (
+    detect_script_language,
+    ethiopic_ortho_regex,
+    normalize_ethiopic_orthography,
+)
+from config import CHUNK_OVERLAP, CHUNK_SIZE, ENABLE_OCR, MAX_FILE_SIZE_BYTES, PDF_EXTRACTION_VERSION
 
 PDF_MAGIC_BYTES: Final[bytes] = b"%PDF-"
 EMPTY_PDF_MESSAGE: Final[str] = (
@@ -59,22 +64,14 @@ def replace_ethiopic_punctuation(text: str, replacement: str = " ") -> str:
 
 
 def ethiopic_morphology_regex(term: str) -> str:
-    """Build a compact regex matching common Ethiopic final-vowel inflections.
+    """Build a regex matching Ethiopic orthographic + final-vowel inflections.
 
-    Example: 'ፈቃድ' -> 'ፈቃ[ደ-ዶ]' (matches ፈቃድ, ፈቃዱ, ፈቃዶች, ...)
-             'ቤት'  -> 'ቤ[ተ-ቶ]'  (matches ቤት, ቤቱ, ቤቶች, ቤታችን, ...)
-             'ስልክ' -> 'ስል[ከ-ኮ]' (matches ስልክ, ስልኩ, ስልኬ, ...)
+    Example: 'ፈቃድ' -> matches ፈቃድ, ፈቃዱ, ፈቃዶች
+             'አንቀጽ' -> matches አንቀጽ, አንቀፅ, አንቀጹ
+             'መሣሪያ' -> matches መሣሪያ, መሳሪያ
+             'ኃላፊነት' -> matches ኃላፊነት, ሀላፊነት, ሃላፊነት
     """
-    if not term:
-        return ""
-    last = term[-1]
-    cp = ord(last)
-    # In Ethiopic Unicode, consonant rows are 8-slot blocks where offset % 8 == 5
-    # is the 6th-order (sädis / vowelless) form (e.g. ድ, ት, ክ, ር, ን, ል, ም, ስ, ብ).
-    if len(term) >= 2 and 0x1200 <= cp <= 0x1356 and ((cp - 0x1200) % 8) == 5:
-        base = cp - 5
-        return re.escape(term[:-1]) + f"[{chr(base)}-{chr(base + 6)}]"
-    return re.escape(term)
+    return ethiopic_ortho_regex(term)
 _ABBREVIATIONS: Final[frozenset[str]] = frozenset(
     {
         "mr",
@@ -754,6 +751,73 @@ def _strip_repeating_headers_footers(pages: list[str]) -> list[str]:
     return cleaned_pages
 
 
+_ARTICLE_NUM_EXTRACT_RE = re.compile(
+    r"(?:አንቀ[ፅጽ]|ARTICLE|SECTION|CHAPTER)\s*(\d+)\b",
+    re.IGNORECASE,
+)
+_CLAUSE_NUM_EXTRACT_RE = re.compile(r"(?<!\d)(\d+\.\d+(?:\.\d+){0,2})(?![0-9.])")
+
+
+def build_chunk_record(
+    *,
+    page_number: int,
+    chunk_index: int,
+    content: str,
+    section_title: str | None = None,
+    article_number: str | None = None,
+    clause_number: str | None = None,
+    content_type: str | None = None,
+    extraction_version: str = PDF_EXTRACTION_VERSION,
+) -> dict[str, Any]:
+    """Build a metadata-rich chunk dict keeping original & normalized text separate."""
+    orig = (content or "").strip()
+    norm = normalize_ethiopic_orthography(orig, fold_punctuation=True)
+    detected_article = article_number
+    if not detected_article:
+        m_art = _ARTICLE_NUM_EXTRACT_RE.search(section_title or orig[:160])
+        if m_art:
+            detected_article = m_art.group(1)
+    detected_clause = clause_number
+    if not detected_clause:
+        for ln in orig.splitlines()[:4]:
+            m_cl = _CLAUSE_NUM_EXTRACT_RE.match(ln.strip())
+            if m_cl:
+                detected_clause = m_cl.group(1)
+                break
+        if not detected_clause and detected_article:
+            m_any = _CLAUSE_NUM_EXTRACT_RE.search(orig[:200])
+            if m_any and m_any.group(1).startswith(f"{detected_article}."):
+                detected_clause = m_any.group(1)
+    if not detected_article and detected_clause:
+        detected_article = detected_clause.split(".")[0]
+
+    detected_type = content_type
+    if not detected_type:
+        pipe_lines = sum(1 for ln in orig.splitlines() if ln.count("|") >= 1)
+        if pipe_lines >= 2:
+            detected_type = "table"
+        elif detected_clause:
+            detected_type = "clause"
+        elif len(orig) <= 90 and _is_standalone_heading(orig.splitlines()[0]):
+            detected_type = "header"
+        else:
+            detected_type = "prose"
+
+    return {
+        "page_number": int(page_number),
+        "chunk_index": int(chunk_index),
+        "content": orig,
+        "original_text": orig,
+        "normalized_text": norm,
+        "section_title": (section_title or "").strip() or None,
+        "article_number": detected_article,
+        "clause_number": detected_clause,
+        "language": detect_script_language(orig),
+        "content_type": detected_type,
+        "extraction_version": extraction_version,
+    }
+
+
 def _detect_heading_in_text(text: str) -> str | None:
     """Detect a crisp section heading line inside a page/chunk (English or Amharic)."""
     for raw_line in text.split("\n"):
@@ -794,6 +858,18 @@ def extract_and_chunk_pdf_report(
             fitz_text = _extract_page_text_with_tables(page)
             chosen_text = fitz_text
             fitz_q = _analyze_text_quality(fitz_text)
+
+            # Optional local OCR hook when a page has zero selectable text.
+            if not (chosen_text or "").strip() and ENABLE_OCR:
+                try:
+                    import ocr_utils
+
+                    ocr_text = ocr_utils.ocr_pdf_page(page)
+                    if ocr_text.strip():
+                        chosen_text = ocr_text
+                        fitz_q = _analyze_text_quality(chosen_text)
+                except Exception:
+                    pass
 
             # Consult pdfplumber when PyMuPDF produces unspaced Ethiopic runs or weak text.
             if fitz_q["unspaced"] or fitz_q["long_ethiopic_runs"] >= 1 or fitz_q["corrupted"]:
@@ -848,12 +924,20 @@ def extract_and_chunk_pdf_report(
                     skipped_pages.append(page_number)
                     continue
                 for chunk_index, content in enumerate(page_chunks):
+                    first_line = content.splitlines()[0].strip() if content else ""
+                    sec_title = (
+                        first_line
+                        if first_line and _is_article_heading(first_line)
+                        else (active_article_title or None)
+                    )
                     chunks.append(
-                        {
-                            "page_number": page_number,
-                            "chunk_index": chunk_index,
-                            "content": content,
-                        }
+                        build_chunk_record(
+                            page_number=page_number,
+                            chunk_index=chunk_index,
+                            content=content,
+                            section_title=sec_title,
+                            extraction_version=PDF_EXTRACTION_VERSION,
+                        )
                     )
             else:
                 normalized = normalize_page_text(raw_text)
@@ -879,11 +963,13 @@ def extract_and_chunk_pdf_report(
                         active_heading = heading_in_chunk
 
                     chunks.append(
-                        {
-                            "page_number": page_number,
-                            "chunk_index": chunk_index,
-                            "content": content,
-                        }
+                        build_chunk_record(
+                            page_number=page_number,
+                            chunk_index=chunk_index,
+                            content=content,
+                            section_title=heading_in_chunk or active_heading,
+                            extraction_version=PDF_EXTRACTION_VERSION,
+                        )
                     )
     except PDFProcessingError:
         raise

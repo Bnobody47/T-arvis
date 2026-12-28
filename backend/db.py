@@ -27,6 +27,7 @@ from psycopg.errors import UniqueViolation
 from psycopg.rows import dict_row
 
 import config
+from amharic_nlp import normalize_ethiopic_orthography
 from pdf_utils import (
     contains_ethiopic,
     ethiopic_morphology_regex,
@@ -348,6 +349,38 @@ def init_db() -> None:
                     ON chunks (document_id);
                     """
                 )
+                # Additive RAG metadata migrations (safe on existing databases; zero data loss).
+                for _col_sql in (
+                    "ALTER TABLE chunks ADD COLUMN IF NOT EXISTS section_title TEXT NULL;",
+                    "ALTER TABLE chunks ADD COLUMN IF NOT EXISTS article_number TEXT NULL;",
+                    "ALTER TABLE chunks ADD COLUMN IF NOT EXISTS clause_number TEXT NULL;",
+                    "ALTER TABLE chunks ADD COLUMN IF NOT EXISTS language TEXT NULL;",
+                    "ALTER TABLE chunks ADD COLUMN IF NOT EXISTS content_type TEXT NOT NULL DEFAULT 'prose';",
+                    "ALTER TABLE chunks ADD COLUMN IF NOT EXISTS original_text TEXT NULL;",
+                    "ALTER TABLE chunks ADD COLUMN IF NOT EXISTS normalized_text TEXT NULL;",
+                    "ALTER TABLE chunks ADD COLUMN IF NOT EXISTS previous_chunk_id INTEGER NULL;",
+                    "ALTER TABLE chunks ADD COLUMN IF NOT EXISTS next_chunk_id INTEGER NULL;",
+                    "ALTER TABLE chunks ADD COLUMN IF NOT EXISTS extraction_version TEXT NULL;",
+                ):
+                    cur.execute(_col_sql)
+                cur.execute(
+                    """
+                    CREATE INDEX IF NOT EXISTS idx_chunks_doc_clause
+                    ON chunks (document_id, clause_number);
+                    """
+                )
+                cur.execute(
+                    """
+                    CREATE INDEX IF NOT EXISTS idx_chunks_doc_article
+                    ON chunks (document_id, article_number);
+                    """
+                )
+                cur.execute(
+                    """
+                    CREATE INDEX IF NOT EXISTS idx_chunks_norm_fts
+                    ON chunks USING GIN (to_tsvector('simple', COALESCE(normalized_text, '')));
+                    """
+                )
                 cur.execute(
                     """
                     CREATE INDEX IF NOT EXISTS idx_chunks_doc_page_idx
@@ -652,26 +685,52 @@ def save_document_with_chunks(
                     if embeddings is not None and len(embeddings) != len(chunks):
                         raise ValueError("embeddings length must match chunks length.")
 
-                    if embeddings is not None and chunks:
-                        chunk_ids: list[int] = []
-                        for chunk in chunks:
-                            cur.execute(
-                                """
-                                INSERT INTO chunks (document_id, page_number, chunk_index, content)
-                                VALUES (%(document_id)s, %(page_number)s, %(chunk_index)s, %(content)s)
-                                RETURNING id;
-                                """,
-                                {
-                                    "document_id": document_id,
-                                    "page_number": int(chunk["page_number"]),
-                                    "chunk_index": int(chunk["chunk_index"]),
-                                    "content": str(chunk["content"]),
-                                },
+                    chunk_ids: list[int] = []
+                    for chunk in chunks:
+                        orig_text = str(chunk.get("original_text") or chunk["content"])
+                        norm_text = str(
+                            chunk.get("normalized_text")
+                            or normalize_ethiopic_orthography(orig_text, fold_punctuation=True)
+                        )
+                        cur.execute(
+                            """
+                            INSERT INTO chunks (
+                                document_id, page_number, chunk_index, content,
+                                section_title, article_number, clause_number,
+                                language, content_type, original_text,
+                                normalized_text, extraction_version
                             )
-                            inserted = cur.fetchone()
-                            assert inserted is not None
-                            chunk_ids.append(inserted["id"])
+                            VALUES (
+                                %(document_id)s, %(page_number)s, %(chunk_index)s, %(content)s,
+                                %(section_title)s, %(article_number)s, %(clause_number)s,
+                                %(language)s, %(content_type)s, %(original_text)s,
+                                %(normalized_text)s, %(extraction_version)s
+                            )
+                            RETURNING id;
+                            """,
+                            {
+                                "document_id": document_id,
+                                "page_number": int(chunk["page_number"]),
+                                "chunk_index": int(chunk["chunk_index"]),
+                                "content": orig_text,
+                                "section_title": chunk.get("section_title"),
+                                "article_number": chunk.get("article_number"),
+                                "clause_number": chunk.get("clause_number"),
+                                "language": chunk.get("language"),
+                                "content_type": chunk.get("content_type") or "prose",
+                                "original_text": orig_text,
+                                "normalized_text": norm_text,
+                                "extraction_version": chunk.get("extraction_version") or extraction_version,
+                            },
+                        )
+                        inserted = cur.fetchone()
+                        assert inserted is not None
+                        chunk_ids.append(int(inserted["id"]))
 
+                    # Link sequential previous_chunk_id / next_chunk_id within the document.
+                    _link_chunk_neighbors(cur, chunk_ids)
+
+                    if embeddings is not None and chunk_ids:
                         if config.is_vector_search_enabled():
                             embedding_rows = [
                                 {
@@ -718,23 +777,6 @@ def save_document_with_chunks(
                                 """,
                                 local_rows,
                             )
-                    elif chunks:
-                        chunk_rows = [
-                            {
-                                "document_id": document_id,
-                                "page_number": int(chunk["page_number"]),
-                                "chunk_index": int(chunk["chunk_index"]),
-                                "content": str(chunk["content"]),
-                            }
-                            for chunk in chunks
-                        ]
-                        cur.executemany(
-                            """
-                            INSERT INTO chunks (document_id, page_number, chunk_index, content)
-                            VALUES (%(document_id)s, %(page_number)s, %(chunk_index)s, %(content)s);
-                            """,
-                            chunk_rows,
-                        )
 
                     result = dict(doc_row)
                     result["chunk_count"] = len(chunks)
@@ -781,6 +823,30 @@ def update_document_metadata(
                 )
 
 
+def _link_chunk_neighbors(cur: Any, chunk_ids: Sequence[int]) -> None:
+    """Populate previous_chunk_id and next_chunk_id pointers inside one transaction."""
+    if len(chunk_ids) <= 1:
+        return
+    updates = []
+    for idx, cid in enumerate(chunk_ids):
+        updates.append(
+            {
+                "id": int(cid),
+                "prev_id": int(chunk_ids[idx - 1]) if idx > 0 else None,
+                "next_id": int(chunk_ids[idx + 1]) if idx + 1 < len(chunk_ids) else None,
+            }
+        )
+    cur.executemany(
+        """
+        UPDATE chunks
+        SET previous_chunk_id = %(prev_id)s,
+            next_chunk_id = %(next_id)s
+        WHERE id = %(id)s;
+        """,
+        updates,
+    )
+
+
 def replace_document_chunks(
     document_id: int,
     page_count: int,
@@ -813,20 +879,45 @@ def replace_document_chunks(
                 )
                 chunk_ids: list[int] = []
                 for chunk in chunks:
+                    orig_text = str(chunk.get("original_text") or chunk["content"])
+                    norm_text = str(
+                        chunk.get("normalized_text")
+                        or normalize_ethiopic_orthography(orig_text, fold_punctuation=True)
+                    )
                     cur.execute(
                         """
-                        INSERT INTO chunks (document_id, page_number, chunk_index, content)
-                        VALUES (%(document_id)s, %(page_number)s, %(chunk_index)s, %(content)s)
+                        INSERT INTO chunks (
+                            document_id, page_number, chunk_index, content,
+                            section_title, article_number, clause_number,
+                            language, content_type, original_text,
+                            normalized_text, extraction_version
+                        )
+                        VALUES (
+                            %(document_id)s, %(page_number)s, %(chunk_index)s, %(content)s,
+                            %(section_title)s, %(article_number)s, %(clause_number)s,
+                            %(language)s, %(content_type)s, %(original_text)s,
+                            %(normalized_text)s, %(extraction_version)s
+                        )
                         RETURNING id;
                         """,
                         {
                             "document_id": int(document_id),
                             "page_number": int(chunk["page_number"]),
                             "chunk_index": int(chunk["chunk_index"]),
-                            "content": str(chunk["content"]),
+                            "content": orig_text,
+                            "section_title": chunk.get("section_title"),
+                            "article_number": chunk.get("article_number"),
+                            "clause_number": chunk.get("clause_number"),
+                            "language": chunk.get("language"),
+                            "content_type": chunk.get("content_type") or "prose",
+                            "original_text": orig_text,
+                            "normalized_text": norm_text,
+                            "extraction_version": chunk.get("extraction_version") or extraction_version,
                         },
                     )
                     chunk_ids.append(int(cur.fetchone()["id"]))
+
+                _link_chunk_neighbors(cur, chunk_ids)
 
                 if embeddings is not None and chunk_ids:
                     model_name = embedding_model or config.EMBEDDING_MODEL
@@ -899,7 +990,17 @@ def get_all_chunks_for_document(
                     d.file_type,
                     c.page_number,
                     c.chunk_index,
-                    c.content
+                    c.content,
+                    c.section_title,
+                    c.article_number,
+                    c.clause_number,
+                    c.language,
+                    c.content_type,
+                    c.original_text,
+                    c.normalized_text,
+                    c.previous_chunk_id,
+                    c.next_chunk_id,
+                    c.extraction_version
                 FROM chunks c
                 JOIN documents d ON d.id = c.document_id
                 WHERE c.document_id = %(document_id)s::integer
@@ -971,9 +1072,12 @@ def _search_chunks_bilingual(
     - Parameterized ILIKE substring match for Amharic terms so morphological forms
       (e.g. 'ቤት' matching 'ቤቶች' / 'ከቤቱ', 'ፈቃድ' matching 'ፈቃዱ') are found.
     """
+    norm_am_terms = [normalize_ethiopic_orthography(t, fold_punctuation=True) for t in amharic_terms]
+    norm_am_terms = [t for t in norm_am_terms if t]
     params: dict[str, Any] = {
         "english_query": english_query,
-        "simple_query": " ".join(amharic_terms),
+        "simple_query": " ".join(dict.fromkeys(amharic_terms + norm_am_terms)),
+        "norm_query": " ".join(dict.fromkeys(norm_am_terms)),
         "document_id": document_id,
         "limit": int(limit),
     }
@@ -995,6 +1099,9 @@ def _search_chunks_bilingual(
 
     if amharic_terms:
         match_clauses.append("(pq.tsq_simple IS NOT NULL AND c.search_vector_simple @@ pq.tsq_simple)")
+        match_clauses.append(
+            "(pq.tsq_norm IS NOT NULL AND to_tsvector('simple', COALESCE(c.normalized_text, '')) @@ pq.tsq_norm)"
+        )
         for idx, term in enumerate(amharic_terms):
             pkey = f"am_rx_{idx}"
             params[pkey] = ethiopic_morphology_regex(term)
@@ -1007,11 +1114,14 @@ def _search_chunks_bilingual(
     if clause_nums:
         for idx, cnum in enumerate(clause_nums):
             pkey = f"cl_rx_{idx}"
+            pval = f"cl_eq_{idx}"
             params[pkey] = rf"(?<![0-9.]){re.escape(cnum)}(?![0-9.])"
-            match_clauses.append(f"c.content ~ %({pkey})s::text")
+            params[pval] = cnum
+            match_clauses.append(f"(c.clause_number = %({pval})s::text OR c.content ~ %({pkey})s::text)")
             # Strongly prioritize exact dotted clause numbers (e.g. 3.5 over 3.2 / 3.7).
             hit_sum_parts.append(
-                f"(CASE WHEN c.content ~ %({pkey})s::text THEN 6 ELSE 0 END)"
+                f"(CASE WHEN c.clause_number = %({pval})s::text THEN 8 "
+                f"WHEN c.content ~ %({pkey})s::text THEN 6 ELSE 0 END)"
             )
 
     if not match_clauses:
@@ -1031,7 +1141,11 @@ def _search_chunks_bilingual(
                 NULLIF(
                     replace(plainto_tsquery('simple', %(simple_query)s::text)::text, ' & ', ' | '),
                     ''
-                )::tsquery AS tsq_simple
+                )::tsquery AS tsq_simple,
+                NULLIF(
+                    replace(plainto_tsquery('simple', %(norm_query)s::text)::text, ' & ', ' | '),
+                    ''
+                )::tsquery AS tsq_norm
         )
         SELECT
             c.id,
@@ -1041,6 +1155,16 @@ def _search_chunks_bilingual(
             c.page_number,
             c.chunk_index,
             c.content,
+            c.section_title,
+            c.article_number,
+            c.clause_number,
+            c.language,
+            c.content_type,
+            c.original_text,
+            c.normalized_text,
+            c.previous_chunk_id,
+            c.next_chunk_id,
+            c.extraction_version,
             CASE
                 WHEN pq.tsq_en IS NOT NULL AND c.search_vector @@ pq.tsq_en THEN
                     ts_headline(
@@ -1054,6 +1178,7 @@ def _search_chunks_bilingual(
             (
                 CASE WHEN pq.tsq_en IS NOT NULL THEN ts_rank_cd(c.search_vector, pq.tsq_en, 1) ELSE 0.0 END
                 + CASE WHEN pq.tsq_simple IS NOT NULL THEN ts_rank_cd(c.search_vector_simple, pq.tsq_simple, 1) ELSE 0.0 END
+                + CASE WHEN pq.tsq_norm IS NOT NULL THEN ts_rank_cd(to_tsvector('simple', COALESCE(c.normalized_text, '')), pq.tsq_norm, 1) ELSE 0.0 END
             ) AS score,
             ({matched_terms_expr})::integer AS matched_terms
         FROM chunks c
@@ -1093,6 +1218,16 @@ def _search_chunks_bilingual(
                 "page_number": int(row["page_number"]),
                 "chunk_index": int(row["chunk_index"]),
                 "content": row["content"],
+                "section_title": row.get("section_title"),
+                "article_number": row.get("article_number"),
+                "clause_number": row.get("clause_number"),
+                "language": row.get("language"),
+                "content_type": row.get("content_type") or "prose",
+                "original_text": row.get("original_text") or row["content"],
+                "normalized_text": row.get("normalized_text"),
+                "previous_chunk_id": row.get("previous_chunk_id"),
+                "next_chunk_id": row.get("next_chunk_id"),
+                "extraction_version": row.get("extraction_version"),
                 "highlighted_content": highlighted,
                 "snippet": snippet,
                 "is_truncated": is_truncated,
@@ -1154,9 +1289,14 @@ def search_chunks_keyword(
     clause_hit_parts: list[str] = []
     for idx, cnum in enumerate(clause_nums):
         pkey = f"cl_rx_{idx}"
+        pval = f"cl_eq_{idx}"
         params[pkey] = rf"(?<![0-9.]){re.escape(cnum)}(?![0-9.])"
-        clause_match_parts.append(f"c.content ~ %({pkey})s::text")
-        clause_hit_parts.append(f"(CASE WHEN c.content ~ %({pkey})s::text THEN 6 ELSE 0 END)")
+        params[pval] = cnum
+        clause_match_parts.append(f"(c.clause_number = %({pval})s::text OR c.content ~ %({pkey})s::text)")
+        clause_hit_parts.append(
+            f"(CASE WHEN c.clause_number = %({pval})s::text THEN 8 "
+            f"WHEN c.content ~ %({pkey})s::text THEN 6 ELSE 0 END)"
+        )
 
     where_extra = f" OR {' OR '.join(clause_match_parts)}" if clause_match_parts else ""
     hits_extra = f" + {' + '.join(clause_hit_parts)}" if clause_hit_parts else ""
@@ -1178,6 +1318,16 @@ def search_chunks_keyword(
             c.page_number,
             c.chunk_index,
             c.content,
+            c.section_title,
+            c.article_number,
+            c.clause_number,
+            c.language,
+            c.content_type,
+            c.original_text,
+            c.normalized_text,
+            c.previous_chunk_id,
+            c.next_chunk_id,
+            c.extraction_version,
             CASE
                 WHEN pq.tsq IS NOT NULL AND c.search_vector @@ pq.tsq THEN
                     ts_headline(
@@ -1227,6 +1377,16 @@ def search_chunks_keyword(
                 "page_number": int(row["page_number"]),
                 "chunk_index": int(row["chunk_index"]),
                 "content": row["content"],
+                "section_title": row.get("section_title"),
+                "article_number": row.get("article_number"),
+                "clause_number": row.get("clause_number"),
+                "language": row.get("language"),
+                "content_type": row.get("content_type") or "prose",
+                "original_text": row.get("original_text") or row["content"],
+                "normalized_text": row.get("normalized_text"),
+                "previous_chunk_id": row.get("previous_chunk_id"),
+                "next_chunk_id": row.get("next_chunk_id"),
+                "extraction_version": row.get("extraction_version"),
                 "highlighted_content": highlighted,
                 "snippet": snippet,
                 "is_truncated": is_truncated,
@@ -1287,6 +1447,16 @@ def _format_fallback_row(row: dict[str, Any], max_chars: int = 380) -> dict[str,
         "page_number": int(row["page_number"]),
         "chunk_index": int(row["chunk_index"]),
         "content": content,
+        "section_title": row.get("section_title"),
+        "article_number": row.get("article_number"),
+        "clause_number": row.get("clause_number"),
+        "language": row.get("language"),
+        "content_type": row.get("content_type") or "prose",
+        "original_text": row.get("original_text") or content,
+        "normalized_text": row.get("normalized_text"),
+        "previous_chunk_id": row.get("previous_chunk_id"),
+        "next_chunk_id": row.get("next_chunk_id"),
+        "extraction_version": row.get("extraction_version"),
         "highlighted_content": content,
         "snippet": snippet,
         "is_truncated": is_truncated,
@@ -1505,11 +1675,58 @@ def get_embedding_stats(model_name: str, workspace: Optional[str] = None) -> dic
     }
 
 
-def _load_vector_cache(model_name: str) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Load and cache all normalized chunk vectors for `model_name` as a NumPy matrix."""
+def get_embedding_compatibility(
+    model_name: str,
+    expected_dim: Optional[int] = None,
+    workspace: Optional[str] = None,
+) -> dict[str, Any]:
+    """Detect stored vectors from incompatible embedding models or dimensions."""
+    dim = int(expected_dim if expected_dim is not None else config.EMBEDDING_DIM)
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT e.model_name, e.dim, COUNT(*)::integer AS cnt
+                FROM chunk_embeddings_local e
+                JOIN chunks c ON c.id = e.chunk_id
+                JOIN documents d ON d.id = c.document_id
+                WHERE (%(workspace)s::text IS NULL OR d.workspace = %(workspace)s::text)
+                GROUP BY e.model_name, e.dim
+                ORDER BY cnt DESC;
+                """,
+                {"workspace": workspace},
+            )
+            groups = [dict(r) for r in cur.fetchall()]
+
+    active_count = 0
+    incompatible: list[dict[str, Any]] = []
+    for g in groups:
+        if str(g["model_name"]) == model_name and int(g["dim"]) == dim:
+            active_count += int(g["cnt"])
+        else:
+            incompatible.append(
+                {
+                    "model_name": str(g["model_name"]),
+                    "dim": int(g["dim"]),
+                    "chunk_count": int(g["cnt"]),
+                }
+            )
+    return {
+        "active_model": model_name,
+        "active_dim": dim,
+        "active_embedded_chunks": active_count,
+        "incompatible_models": incompatible,
+        "has_mismatch": bool(incompatible),
+    }
+
+
+def _load_vector_cache(model_name: str, expected_dim: Optional[int] = None) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Load and cache all normalized chunk vectors for exact `(model_name, dim)`."""
+    target_dim_filter = int(expected_dim if expected_dim is not None else config.EMBEDDING_DIM)
+    cache_key = f"{model_name}:{target_dim_filter}"
     with _VECTOR_CACHE_LOCK:
         if (
-            _VECTOR_CACHE["model_name"] == model_name
+            _VECTOR_CACHE["model_name"] == cache_key
             and _VECTOR_CACHE["matrix"] is not None
         ):
             return (
@@ -1526,9 +1743,10 @@ def _load_vector_cache(model_name: str) -> tuple[np.ndarray, np.ndarray, np.ndar
                 FROM chunk_embeddings_local e
                 JOIN chunks c ON c.id = e.chunk_id
                 WHERE e.model_name = %(model_name)s::text
+                  AND e.dim = %(dim)s::integer
                 ORDER BY e.chunk_id ASC;
                 """,
-                {"model_name": model_name},
+                {"model_name": model_name, "dim": target_dim_filter},
             )
             rows = cur.fetchall()
 
@@ -1536,7 +1754,7 @@ def _load_vector_cache(model_name: str) -> tuple[np.ndarray, np.ndarray, np.ndar
         empty_ids = np.empty(0, dtype=np.int64)
         empty_mat = np.empty((0, 0), dtype=np.float32)
         with _VECTOR_CACHE_LOCK:
-            _VECTOR_CACHE["model_name"] = model_name
+            _VECTOR_CACHE["model_name"] = cache_key
             _VECTOR_CACHE["chunk_ids"] = empty_ids
             _VECTOR_CACHE["doc_ids"] = empty_ids
             _VECTOR_CACHE["matrix"] = empty_mat
@@ -1550,7 +1768,7 @@ def _load_vector_cache(model_name: str) -> tuple[np.ndarray, np.ndarray, np.ndar
     matrix = np.frombuffer(raw_bytes, dtype=np.float32).reshape(len(valid_rows), target_dim)
 
     with _VECTOR_CACHE_LOCK:
-        _VECTOR_CACHE["model_name"] = model_name
+        _VECTOR_CACHE["model_name"] = cache_key
         _VECTOR_CACHE["chunk_ids"] = chunk_ids
         _VECTOR_CACHE["doc_ids"] = doc_ids
         _VECTOR_CACHE["matrix"] = matrix
@@ -1577,7 +1795,17 @@ def get_chunks_by_ids(
                     d.file_type,
                     c.page_number,
                     c.chunk_index,
-                    c.content
+                    c.content,
+                    c.section_title,
+                    c.article_number,
+                    c.clause_number,
+                    c.language,
+                    c.content_type,
+                    c.original_text,
+                    c.normalized_text,
+                    c.previous_chunk_id,
+                    c.next_chunk_id,
+                    c.extraction_version
                 FROM chunks c
                 JOIN documents d ON d.id = c.document_id
                 WHERE c.id = ANY(%(chunk_ids)s::integer[])
@@ -1601,11 +1829,10 @@ def search_chunks_semantic(
     if limit <= 0:
         return []
 
-    chunk_ids, doc_ids, matrix = _load_vector_cache(model_name)
+    q_vec = _normalize_vector(query_vector)
+    chunk_ids, doc_ids, matrix = _load_vector_cache(model_name, expected_dim=int(q_vec.shape[0]))
     if matrix.size == 0:
         return []
-
-    q_vec = _normalize_vector(query_vector)
     if q_vec.shape[0] != matrix.shape[1]:
         return []
 
@@ -1781,6 +2008,10 @@ def _to_source_refs(sources: Optional[list[dict[str, Any]]]) -> Optional[list[di
                 "match_type": s.get("match_type"),
                 "semantic_score": s.get("semantic_score"),
                 "matched_terms": s.get("matched_terms"),
+                "section_title": s.get("section_title"),
+                "article_number": s.get("article_number"),
+                "clause_number": s.get("clause_number"),
+                "content_type": s.get("content_type"),
             }
         )
     return refs
@@ -1809,7 +2040,7 @@ def _hydrate_message_sources(
             live_chunk = live.get(int(cid)) if cid is not None else None
             if live_chunk is not None:
                 merged = dict(live_chunk)
-                for key in ("source_id", "match_type", "semantic_score", "matched_terms"):
+                for key in ("source_id", "match_type", "semantic_score", "matched_terms", "section_title", "article_number", "clause_number", "content_type"):
                     if s.get(key) is not None:
                         merged[key] = s.get(key)
                 merged["deleted"] = False
