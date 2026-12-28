@@ -101,6 +101,9 @@ CORS_ORIGINS: list[str] = _parse_origins(os.getenv("CORS_ORIGINS"))
 # Option A (default in AI mode): extension-free BYTEA float32 embeddings stored
 # inside PostgreSQL + in-memory NumPy cosine similarity + RRF fusion (no pgvector needed).
 ENABLE_HYBRID_SEARCH: bool = _parse_bool("ENABLE_HYBRID_SEARCH", default=True)
+# When false in AI mode, keeps hybrid retrieval + instant contact extraction but
+# skips LLM answer rewriting (instant, offline, zero hallucinations).
+ENABLE_LLM_ANSWERS: bool = _parse_bool("ENABLE_LLM_ANSWERS", default=True)
 HYBRID_RRF_K: int = _parse_positive_int("HYBRID_RRF_K", 60)
 HYBRID_MIN_SEMANTIC_SCORE: float = _parse_positive_float("HYBRID_MIN_SEMANTIC_SCORE", 0.36)
 EMBEDDING_BATCH_SIZE: int = _parse_positive_int("EMBEDDING_BATCH_SIZE", 16)
@@ -116,6 +119,23 @@ OLLAMA_NUM_CTX: int = _parse_positive_int("OLLAMA_NUM_CTX", 1536)
 OLLAMA_NUM_PREDICT: int = _parse_positive_int("OLLAMA_NUM_PREDICT", 220)
 # Keep AI prompt context compact so small local models (e.g. llama3.2:1b) stay accurate.
 AI_MAX_CONTEXT_PASSAGES: int = _parse_positive_int("AI_MAX_CONTEXT_PASSAGES", 2)
+# Language mode for responses to Amharic queries:
+#   "auto"    -> Amharic for strong multilingual models (qwen3/qwen2.5/gemma3),
+#                clear English (with verbatim Amharic quotes) for small models (gemma2:2b/llama3.2)
+#   "amharic" -> always force Amharic output
+#   "english" -> always answer in clear English
+ALLOWED_AMHARIC_ANSWER_MODES: Final[tuple[str, ...]] = ("auto", "amharic", "english")
+
+
+def _parse_amharic_answer_mode(raw: str | None) -> str:
+    mode = (raw or "auto").strip().lower()
+    if mode not in ALLOWED_AMHARIC_ANSWER_MODES:
+        allowed = ", ".join(ALLOWED_AMHARIC_ANSWER_MODES)
+        raise ValueError(f"Invalid AMHARIC_ANSWER_MODE {mode!r}. Allowed values: {allowed}.")
+    return mode
+
+
+AMHARIC_ANSWER_MODE: str = _parse_amharic_answer_mode(os.getenv("AMHARIC_ANSWER_MODE"))
 EMBEDDING_MODEL: str = (os.getenv("EMBEDDING_MODEL") or "nomic-embed-text").strip()
 EMBEDDING_DIM: int = _parse_positive_int("EMBEDDING_DIM", 768)
 OPENAI_API_KEY: str | None = os.getenv("OPENAI_API_KEY") or None

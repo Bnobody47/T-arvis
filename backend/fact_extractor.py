@@ -430,6 +430,10 @@ def _extract_phones(text: str) -> list[str]:
         # Skip ISO-style calendar dates such as 2026-12-23
         if re.fullmatch(r"(?:19|20)\d{2}[-/.]\d{2}[-/.]\d{2}", raw):
             continue
+        # Skip tax / TIN / VAT IDs (e.g. Ethiopian "የግብርከፋይመለያቁጥር0078809552")
+        prefix = (text or "")[max(0, match.start() - 28) : match.start()]
+        if re.search(r"(?:tin|tax\s*id|vat|ግብር|መለያ)", prefix, re.IGNORECASE):
+            continue
         if digits not in seen_digits:
             seen_digits.add(digits)
             found.append(raw)

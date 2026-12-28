@@ -30,6 +30,7 @@ from pdf_utils import (
     chunk_text,
     compute_sha256,
     extract_and_chunk_pdf,
+    extract_and_chunk_pdf_report,
     normalize_page_text,
     sanitize_filename,
 )
@@ -445,6 +446,39 @@ def extract_and_chunk_doc(
     raise EmptyDocumentTextError(LEGACY_DOC_UNAVAILABLE_MESSAGE)
 
 
+def extract_and_chunk_document_report(
+    file_bytes: bytes,
+    file_type: str,
+    chunk_size: int = CHUNK_SIZE,
+    chunk_overlap: int = CHUNK_OVERLAP,
+) -> tuple[int, list[dict[str, int | str]], dict[str, Any]]:
+    """Dispatch extraction and return (page_count, chunks, extraction_report)."""
+    kind = file_type.lower().lstrip(".")
+    if kind == "pdf":
+        return extract_and_chunk_pdf_report(
+            file_bytes, chunk_size=chunk_size, chunk_overlap=chunk_overlap
+        )
+    empty_report: dict[str, Any] = {
+        "skipped_pages": [],
+        "low_quality_pages": [],
+        "corrupted_pages": [],
+        "pdfplumber_pages": [],
+        "structured_clauses": False,
+        "warnings": [],
+    }
+    if kind == "docx":
+        pc, ch = extract_and_chunk_docx(
+            file_bytes, chunk_size=chunk_size, chunk_overlap=chunk_overlap
+        )
+        return pc, ch, empty_report
+    if kind == "doc":
+        pc, ch = extract_and_chunk_doc(
+            file_bytes, chunk_size=chunk_size, chunk_overlap=chunk_overlap
+        )
+        return pc, ch, empty_report
+    raise InvalidPDFError(f"Unsupported document type: {file_type!r}.")
+
+
 def extract_and_chunk_document(
     file_bytes: bytes,
     file_type: str,
@@ -452,20 +486,10 @@ def extract_and_chunk_document(
     chunk_overlap: int = CHUNK_OVERLAP,
 ) -> tuple[int, list[dict[str, int | str]]]:
     """Dispatch extraction by validated document type ('pdf', 'docx', 'doc')."""
-    kind = file_type.lower().lstrip(".")
-    if kind == "pdf":
-        return extract_and_chunk_pdf(
-            file_bytes, chunk_size=chunk_size, chunk_overlap=chunk_overlap
-        )
-    if kind == "docx":
-        return extract_and_chunk_docx(
-            file_bytes, chunk_size=chunk_size, chunk_overlap=chunk_overlap
-        )
-    if kind == "doc":
-        return extract_and_chunk_doc(
-            file_bytes, chunk_size=chunk_size, chunk_overlap=chunk_overlap
-        )
-    raise InvalidPDFError(f"Unsupported document type: {file_type!r}.")
+    page_count, chunks, _report = extract_and_chunk_document_report(
+        file_bytes, file_type=file_type, chunk_size=chunk_size, chunk_overlap=chunk_overlap
+    )
+    return page_count, chunks
 
 
 def _light_stem(token: str) -> str:
@@ -477,17 +501,19 @@ def _light_stem(token: str) -> str:
 _DOC_TOKEN_RE = re.compile(r"[a-zA-Z0-9\u1200-\u137F]{2,}")
 
 
-def infer_document_id_from_query(
+def infer_document_scope_from_query(
     query: str,
     documents: list[dict],
-) -> int | None:
-    """Detect when a query explicitly names one uploaded document (English or Amharic).
+) -> tuple[int | None, list[dict]]:
+    """Detect when a query explicitly names uploaded document(s).
 
-    Returns that document's ID only when the filename stem uniquely matches
-    exactly one document in the knowledge base.
+    Returns:
+      - (doc_id, []) when exactly one document matches uniquely.
+      - (None, matched_docs) when multiple documents match ambiguously.
+      - (None, []) when no document name matches.
     """
     if not query or len(documents) < 2:
-        return None
+        return None, []
 
     def _tokens(text: str) -> set[str]:
         out: set[str] = set()
@@ -504,18 +530,69 @@ def infer_document_id_from_query(
 
     query_tokens = _tokens(query)
     if not query_tokens:
-        return None
+        return None, []
 
-    matched_ids: list[int] = []
+    matched_docs: list[dict] = []
     for doc in documents:
         stem = Path(str(doc.get("filename") or "")).stem
         stem_tokens = _tokens(stem)
         if stem_tokens and (query_tokens & stem_tokens):
-            matched_ids.append(int(doc["id"]))
+            matched_docs.append(doc)
 
-    if len(matched_ids) == 1:
-        return matched_ids[0]
-    return None
+    if len(matched_docs) == 1:
+        return int(matched_docs[0]["id"]), []
+    if len(matched_docs) > 1:
+        return None, matched_docs
+    return None, []
+
+
+def infer_document_id_from_query(
+    query: str,
+    documents: list[dict],
+) -> int | None:
+    """Return a document's ID only when the query uniquely names one uploaded file."""
+    doc_id, _ambiguous = infer_document_scope_from_query(query, documents)
+    return doc_id
+
+
+_SCOPE_PHRASE_EN_RE = re.compile(
+    r"\b(?:in|from|inside)\s+(?:the\s+)?[a-z0-9_.\- ]{2,40}?\s+"
+    r"(?:file|doc|docx|pdf|document|contract|manual|agreement)\b",
+    re.IGNORECASE,
+)
+
+
+def strip_document_scope_phrase(query: str, filename: str | None) -> str:
+    """Remove an explicit 'in the <file> file' clause before searching inside that file.
+
+    Prevents the filename word itself (e.g. 'machinery') from matching unrelated clauses
+    when the actual topic terms ('insurance', 'premium') are absent from the document.
+    """
+    cleaned = (query or "").strip()
+    if not cleaned or not filename:
+        return cleaned
+    stem_tokens = {
+        _light_stem(t.lower()) if not any("\u1200" <= ch <= "\u137F" for ch in t) else t.lower()
+        for t in _DOC_TOKEN_RE.findall(Path(filename).stem)
+        if t.lower() not in _SAFE_DOC_FILENAME_STOP_WORDS and len(t) >= 2
+    }
+    if not stem_tokens:
+        return cleaned
+
+    def _drop_if_matches(match: re.Match[str]) -> str:
+        phrase = match.group(0)
+        phrase_tokens = {
+            _light_stem(t.lower()) if not any("\u1200" <= ch <= "\u137F" for ch in t) else t.lower()
+            for t in _DOC_TOKEN_RE.findall(phrase)
+            if t.lower() not in _SAFE_DOC_FILENAME_STOP_WORDS and len(t) >= 2
+        }
+        if phrase_tokens & stem_tokens:
+            return " "
+        return phrase
+
+    stripped = _SCOPE_PHRASE_EN_RE.sub(_drop_if_matches, cleaned)
+    stripped = re.sub(r"\s+", " ", stripped).strip(" ?.,!")
+    return stripped if len(stripped) >= 3 else cleaned
 
 
 __all__ = [
@@ -531,9 +608,13 @@ __all__ = [
     "compute_sha256",
     "extract_and_chunk_doc",
     "extract_and_chunk_document",
+    "extract_and_chunk_document_report",
     "extract_and_chunk_docx",
     "extract_and_chunk_pdf",
+    "extract_and_chunk_pdf_report",
     "infer_document_id_from_query",
+    "infer_document_scope_from_query",
+    "strip_document_scope_phrase",
     "validate_document_bytes",
     "validate_document_extension",
 ]

@@ -30,7 +30,7 @@ def main() -> int:
             print("Aborted. No changes were made.")
             return 1
 
-    db.reset_database()
+    db.reset_database(force=True)
     print(f"Database reset complete (SEARCH_MODE={config.SEARCH_MODE}).")
     return 0
 

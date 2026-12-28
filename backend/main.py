@@ -6,6 +6,7 @@ from collections.abc import AsyncIterator, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 import json
+import re
 from typing import Any, Literal, Optional
 
 from fastapi import FastAPI, File, HTTPException, UploadFile, status
@@ -21,10 +22,30 @@ from doc_utils import (
     FileTooLargeError,
     PDFProcessingError,
     compute_sha256,
-    extract_and_chunk_document,
-    infer_document_id_from_query,
+    extract_and_chunk_document_report,
+    infer_document_scope_from_query,
+    strip_document_scope_phrase,
     validate_document_bytes,
     validate_document_extension,
+)
+from pdf_utils import contains_ethiopic
+
+_OVERVIEW_QUERY_RE = re.compile(
+    r"(?:\b(?:summary|summarize|summarise|overview|about\s+this\s+(?:doc|document|pdf|file)|"
+    r"main\s+topic|what\s+is\s+this\s+(?:doc|document|pdf|file)\s+about)\b|"
+    r"ማጠቃለያ|ስለ\s*ሰነዱ|አጠቃላይ\s*መረጃ)",
+    re.IGNORECASE,
+)
+_FALLBACK_CONTACT_QUERY_RE = re.compile(
+    r"(?:\b(?:name|phone|phoen|fone|tel|telephone|mobile|cell|whatsapp|"
+    r"email|e-?mail|mail|contact|linkedin|github|portfolio|website|url|link)\b|"
+    r"ስም|ስልክ|ቁጥር|ኢሜይል|ኢሜል|አድራሻ|እውቂያ)",
+    re.IGNORECASE,
+)
+_EXPLICIT_FILE_SCOPE_RE = re.compile(
+    r"(?:\b(?:in|from|inside)\s+(?:the\s+)?[a-z0-9_.\- ]{2,40}\s+(?:file|doc|docx|pdf|document|contract|manual|agreement)\b|"
+    r"በ.{1,30}(?:ሰነድ|ፋይል|ውል))",
+    re.IGNORECASE,
 )
 
 UPLOAD_READ_CHUNK_BYTES = 1024 * 1024  # 1 MB
@@ -126,9 +147,10 @@ def ai_status() -> dict[str, Any]:
         }
     return {
         "enabled": True,
+        "llm_answers": config.ENABLE_LLM_ANSWERS,
         "hybrid_search": config.is_hybrid_search_enabled(),
         "vector_search": config.ENABLE_VECTOR_SEARCH,
-        "model": config.OLLAMA_MODEL,
+        "model": config.OLLAMA_MODEL if config.ENABLE_LLM_ANSWERS else None,
         "embedding_model": config.EMBEDDING_MODEL,
         "ollama": ai_service.check_ollama_status(),
     }
@@ -260,7 +282,7 @@ async def upload_document(file: UploadFile = File(...)) -> dict[str, Any]:
         )
 
     try:
-        page_count, chunks = extract_and_chunk_document(
+        page_count, chunks, extraction_report = extract_and_chunk_document_report(
             file_bytes,
             file_type=file_type,
             chunk_size=config.CHUNK_SIZE,
@@ -314,17 +336,36 @@ async def upload_document(file: UploadFile = File(...)) -> dict[str, Any]:
         "document": document,
         "chunks_created": document["chunk_count"],
         "chunks_embedded": document.get("embedded_count", 0),
+        "extraction_report": extraction_report,
     }
+    if extraction_report.get("warnings"):
+        payload["warnings"] = extraction_report["warnings"]
     if embedding_warning:
         payload["embedding_warning"] = embedding_warning
     return payload
+
+
+def _allows_fallback_context(query: str) -> bool:
+    """Allow opening/regex fallback only for overview or explicit contact lookups."""
+    cleaned = query or ""
+    return bool(
+        _OVERVIEW_QUERY_RE.search(cleaned)
+        or _FALLBACK_CONTACT_QUERY_RE.search(cleaned)
+    )
+
+
+def _format_ambiguity_message(query: str, ambiguous_docs: list[dict[str, Any]]) -> str:
+    names = ", ".join(str(d.get("filename", "")) for d in ambiguous_docs[:5])
+    if contains_ethiopic(query or ""):
+        return f"ተመሳሳይ ስም ያላቸው ብዙ ሰነዶች አሉ፡ {names}። እባክዎ አንድ ሰነድ መርጠው እንደገና ይጠይቁ።"
+    return f"Multiple documents match that name: {names}. Please select one document and ask again."
 
 
 def _run_hybrid_retrieval(
     cleaned_query: str,
     top_k: int,
     scoped_doc_id: Optional[int],
-) -> tuple[list[dict[str, Any]], str]:
+) -> tuple[list[dict[str, Any]], str, Optional[str]]:
     """Run PostgreSQL FTS and Ollama embedding similarity in parallel, fused via RRF."""
     cand_limit = max(top_k * 2, 10)
     model = config.EMBEDDING_MODEL
@@ -340,7 +381,18 @@ def _run_hybrid_retrieval(
         for item in kw_only:
             item.setdefault("match_type", "keyword")
             item.setdefault("semantic_score", None)
-        return kw_only, "keyword"
+        warning = (
+            "embeddings_missing"
+            if embed_stats["total_chunks"] > 0
+            else None
+        )
+        return kw_only, "keyword", warning
+
+    retrieval_warning: Optional[str] = None
+    if embed_stats.get("missing_chunks", 0) > 0:
+        retrieval_warning = (
+            f"partial_embeddings:{embed_stats['embedded_chunks']}/{embed_stats['total_chunks']}"
+        )
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         kw_future = pool.submit(
@@ -367,7 +419,7 @@ def _run_hybrid_retrieval(
         for item in filtered_kw:
             item.setdefault("match_type", "keyword")
             item.setdefault("semantic_score", None)
-        return filtered_kw, "keyword"
+        return filtered_kw, "keyword", "embedding_unavailable"
 
     sem_results = db.search_chunks_semantic(
         query_vector=q_vector,
@@ -378,7 +430,7 @@ def _run_hybrid_retrieval(
     )
 
     if not kw_results and not sem_results:
-        return [], "keyword"
+        return [], "keyword", retrieval_warning
 
     fused = db.fuse_hybrid_results(
         keyword_results=kw_results,
@@ -394,7 +446,7 @@ def _run_hybrid_retrieval(
         strategy = "semantic"
     else:
         strategy = "keyword"
-    return fused, strategy
+    return fused, strategy, retrieval_warning
 
 
 def _retrieve_passages(
@@ -403,24 +455,48 @@ def _retrieve_passages(
     requested_document_id: Optional[int],
     *,
     use_ai: bool,
-) -> tuple[list[dict[str, Any]], bool, Optional[int], str]:
-    """Retrieve accurately scoped knowledge-base passages across PDF and Word docs."""
+) -> tuple[
+    list[dict[str, Any]],
+    bool,
+    Optional[int],
+    Optional[str],
+    list[dict[str, Any]],
+    str,
+    Optional[str],
+]:
+    """Retrieve strictly scoped knowledge-base passages across PDF and Word docs."""
+    docs = db.list_documents()
+    docs_by_id = {int(d["id"]): d for d in docs}
     scoped_doc_id = requested_document_id
-    auto_scoped = False
+    ambiguous_docs: list[dict[str, Any]] = []
 
-    # If the user explicitly names one document (e.g., "in the workers doc"),
-    # scope retrieval to that document first.
     if scoped_doc_id is None:
-        inferred_id = infer_document_id_from_query(cleaned_query, db.list_documents())
+        inferred_id, matched_ambiguous = infer_document_scope_from_query(cleaned_query, docs)
         if inferred_id is not None:
             scoped_doc_id = inferred_id
-            auto_scoped = True
+        elif matched_ambiguous and _EXPLICIT_FILE_SCOPE_RE.search(cleaned_query):
+            ambiguous_docs = [
+                {"id": int(d["id"]), "filename": str(d["filename"])}
+                for d in matched_ambiguous
+            ]
+            return [], False, None, None, ambiguous_docs, "ambiguous", None
 
-    def _run_search(doc_id: Optional[int]) -> tuple[list[dict[str, Any]], str]:
+    scoped_filename = (
+        str(docs_by_id[int(scoped_doc_id)]["filename"])
+        if scoped_doc_id is not None and int(scoped_doc_id) in docs_by_id
+        else None
+    )
+    search_query = (
+        strip_document_scope_phrase(cleaned_query, scoped_filename)
+        if scoped_filename
+        else cleaned_query
+    )
+
+    def _run_search(doc_id: Optional[int]) -> tuple[list[dict[str, Any]], str, Optional[str]]:
         if use_ai and config.is_hybrid_search_enabled():
-            return _run_hybrid_retrieval(cleaned_query, top_k, doc_id)
+            return _run_hybrid_retrieval(search_query, top_k, doc_id)
         kw_hits = db.search_chunks_keyword(
-            query=cleaned_query,
+            query=search_query,
             limit=top_k,
             document_id=doc_id,
             filter_weak_matches=use_ai,
@@ -428,17 +504,13 @@ def _retrieve_passages(
         for item in kw_hits:
             item.setdefault("match_type", "keyword")
             item.setdefault("semantic_score", None)
-        return kw_hits, "keyword"
+        return kw_hits, "keyword", None
 
-    results, retrieval_mode = _run_search(scoped_doc_id)
-
-    # Fall back to all documents only if auto-scoping returned zero hits.
-    if not results and auto_scoped:
-        scoped_doc_id = None
-        results, retrieval_mode = _run_search(None)
+    # Never silently widen an explicit or uniquely inferred file scope to all documents.
+    results, retrieval_mode, retrieval_warning = _run_search(scoped_doc_id)
 
     used_fallback_context = False
-    if use_ai and not results:
+    if use_ai and not results and _allows_fallback_context(cleaned_query):
         results = db.get_ai_fallback_chunks(
             query=cleaned_query,
             limit=config.AI_MAX_CONTEXT_PASSAGES,
@@ -451,7 +523,15 @@ def _retrieve_passages(
         if used_fallback_context:
             retrieval_mode = "fallback"
 
-    return results, used_fallback_context, scoped_doc_id, retrieval_mode
+    return (
+        results,
+        used_fallback_context,
+        scoped_doc_id,
+        scoped_filename,
+        ambiguous_docs,
+        retrieval_mode,
+        retrieval_warning,
+    )
 
 
 @app.post("/search")
@@ -476,26 +556,60 @@ def search(payload: SearchRequest) -> dict[str, Any]:
         if use_ai and history_dicts
         else cleaned_query
     )
-    results, used_fallback_context, _scoped_doc_id, retrieval_mode = _retrieve_passages(
+    (
+        results,
+        used_fallback_context,
+        scoped_doc_id,
+        scoped_filename,
+        ambiguous_docs,
+        retrieval_mode,
+        retrieval_warning,
+    ) = _retrieve_passages(
         cleaned_query=retrieval_query,
         top_k=top_k,
         requested_document_id=payload.document_id,
         use_ai=use_ai,
     )
 
+    if ambiguous_docs:
+        msg = _format_ambiguity_message(cleaned_query, ambiguous_docs)
+        return {
+            "mode": "ai" if use_ai else "keyword",
+            "retrieval_mode": retrieval_mode,
+            "retrieval_warning": retrieval_warning,
+            "scoped_document_id": None,
+            "scoped_filename": None,
+            "ambiguous_documents": ambiguous_docs,
+            "query": cleaned_query,
+            "answer_source": "clarification" if use_ai else None,
+            "answer": msg if use_ai else None,
+            "ai_error": None,
+            "used_fallback_context": False,
+            "results": [],
+        }
+
     if use_ai:
         response = ai_service.answer_with_ollama(
             query=cleaned_query,
             passages=results,
             used_fallback_context=used_fallback_context,
+            scoped=scoped_doc_id is not None,
             history=history_dicts,
         )
         response["retrieval_mode"] = retrieval_mode
+        response["retrieval_warning"] = retrieval_warning
+        response["scoped_document_id"] = scoped_doc_id
+        response["scoped_filename"] = scoped_filename
+        response["ambiguous_documents"] = []
         return response
 
     return {
         "mode": "keyword",
         "retrieval_mode": retrieval_mode,
+        "retrieval_warning": retrieval_warning,
+        "scoped_document_id": scoped_doc_id,
+        "scoped_filename": scoped_filename,
+        "ambiguous_documents": [],
         "query": cleaned_query,
         "results": results,
     }
@@ -545,7 +659,15 @@ def chat_stream(payload: SearchRequest) -> StreamingResponse:
         if use_ai and history_dicts
         else cleaned_query
     )
-    results, used_fallback_context, _scoped_doc_id, retrieval_mode = _retrieve_passages(
+    (
+        results,
+        used_fallback_context,
+        scoped_doc_id,
+        scoped_filename,
+        ambiguous_docs,
+        retrieval_mode,
+        retrieval_warning,
+    ) = _retrieve_passages(
         cleaned_query=retrieval_query,
         top_k=top_k,
         requested_document_id=payload.document_id,
@@ -558,15 +680,29 @@ def chat_stream(payload: SearchRequest) -> StreamingResponse:
             if use_ai and results
             else None
         )
-        answer_source = "direct" if direct_answer is not None else ("ollama" if use_ai else "keyword")
+        use_extractive = use_ai and direct_answer is None and not config.ENABLE_LLM_ANSWERS
+        if ambiguous_docs:
+            answer_source = "clarification"
+        elif direct_answer is not None:
+            answer_source = "direct"
+        elif use_extractive:
+            answer_source = "extractive"
+        elif use_ai:
+            answer_source = "ollama"
+        else:
+            answer_source = "keyword"
 
         yield _ndjson_line(
             {
                 "type": "meta",
                 "mode": "ai" if use_ai else "keyword",
                 "retrieval_mode": retrieval_mode,
+                "retrieval_warning": retrieval_warning,
+                "scoped_document_id": scoped_doc_id,
+                "scoped_filename": scoped_filename,
+                "ambiguous_documents": ambiguous_docs,
                 "query": cleaned_query,
-                "model": config.OLLAMA_MODEL if use_ai else None,
+                "model": config.OLLAMA_MODEL if (use_ai and config.ENABLE_LLM_ANSWERS) else None,
                 "answer_source": answer_source,
                 "used_fallback_context": used_fallback_context,
                 "conversation_id": conv_id,
@@ -577,11 +713,28 @@ def chat_stream(payload: SearchRequest) -> StreamingResponse:
         collected_tokens: list[str] = []
         stream_err: Optional[str] = None
 
+        if ambiguous_docs:
+            clarify = _format_ambiguity_message(cleaned_query, ambiguous_docs)
+            collected_tokens.append(clarify)
+            yield _ndjson_line({"type": "token", "text": clarify})
+            if conv_id is not None:
+                db.append_message(
+                    conv_id,
+                    "assistant",
+                    clarify,
+                    mode="ai" if use_ai else "keyword",
+                    sources=[],
+                )
+            yield _ndjson_line({"type": "done"})
+            return
+
         if not use_ai:
             kw_summary = (
                 f"Found {len(results)} matching {'passage' if len(results) == 1 else 'passages'}."
                 if results
-                else "No matching passages found. Try different keywords."
+                else ai_service.build_no_match_message(
+                    cleaned_query, scoped=scoped_doc_id is not None
+                )
             )
             if conv_id is not None:
                 db.append_message(
@@ -595,11 +748,20 @@ def chat_stream(payload: SearchRequest) -> StreamingResponse:
             return
 
         if not results:
-            collected_tokens.append(ai_service.NO_MATCH_ANSWER)
-            yield _ndjson_line({"type": "token", "text": ai_service.NO_MATCH_ANSWER})
+            no_match = ai_service.build_no_match_message(
+                cleaned_query, scoped=scoped_doc_id is not None
+            )
+            collected_tokens.append(no_match)
+            yield _ndjson_line({"type": "token", "text": no_match})
         elif direct_answer is not None:
             collected_tokens.append(direct_answer)
             yield _ndjson_line({"type": "token", "text": direct_answer})
+        elif use_extractive:
+            extractive = ai_service.build_extractive_answer(
+                cleaned_query, results, scoped=scoped_doc_id is not None
+            )
+            collected_tokens.append(extractive)
+            yield _ndjson_line({"type": "token", "text": extractive})
         else:
             try:
                 for token in ai_service.stream_answer(

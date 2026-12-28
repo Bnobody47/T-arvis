@@ -19,6 +19,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 os.environ.setdefault("SEARCH_MODE", "keyword")
+os.environ.setdefault("ENABLE_LLM_ANSWERS", "true")
 
 BACKEND_DIR = Path(__file__).resolve().parent.parent / "backend"
 if str(BACKEND_DIR) not in sys.path:
@@ -731,7 +732,8 @@ def test_fact_extractor_natural_answers_guards_and_history_filter() -> None:
     ]
     assert fact_extractor.extract_contact_facts(policy_passages)["name"] is None
 
-    # Unhelpful 'not found' or refusal assistant turns are stripped from Ollama history
+    # Unhelpful 'not found' or refusal assistant turns are stripped from Ollama history,
+    # and contact hints are only injected when the question actually involves contact info.
     _url, body = ai_service._build_chat_request(
         "what about his projects?",
         cv_passages,
@@ -744,8 +746,91 @@ def test_fact_extractor_natural_answers_guards_and_history_filter() -> None:
     )
     assert [m["role"] for m in body["messages"]] == ["system", "user", "assistant", "user"]
     assert body["messages"][2]["content"] == "His name is Beamlak Adane."
-    assert "Key contact facts detected" in body["messages"][-1]["content"]
-    assert "beamlakadaneb@gmail.com" in body["messages"][-1]["content"]
+    assert "Key contact facts detected" not in body["messages"][-1]["content"]
+
+    _url, contact_body = ai_service._build_chat_request(
+        "what is his name and projects?",
+        cv_passages,
+    )
+    assert "Key contact facts detected" in contact_body["messages"][-1]["content"]
+    assert "beamlakadaneb@gmail.com" in contact_body["messages"][-1]["content"]
+
+    # Tax IDs (TIN) must not be mislabeled as phone numbers, and "between whom" queries
+    # must not inject contact hints.
+    assert fact_extractor._extract_phones("ስልክቁጥር0913-417831 የግብርከፋይመለያቁጥር0078809552") == ["0913-417831"]
+    _url, party_body = ai_service._build_chat_request(
+        "የመሣሪያ ኪራይ ውሉ በማን እና በማን መካከል ነው?",
+        [{"filename": "Contract.pdf", "page_number": 1, "chunk_index": 0, "content": "ስልክ 0913-417831"}],
+    )
+    assert "Key contact facts detected" not in party_body["messages"][-1]["content"]
+
+    # Option 3: ENABLE_LLM_ANSWERS=false returns instant cited extractive excerpts with zero LLM calls
+    old_llm = config.ENABLE_LLM_ANSWERS
+    try:
+        config.ENABLE_LLM_ANSWERS = False
+        ext_resp = ai_service.answer_with_ollama(
+            "የውሉ ዋና ዓላማ ምንድን ነው?",
+            [
+                {
+                    "filename": "Contract.pdf",
+                    "page_number": 1,
+                    "chunk_index": 0,
+                    "content": ("መግቢያ " * 90) + "አንቀፅ 1 የውሉዓላማ ይህ ውል ማሽነሪ ለመከራየት ነው።",
+                    "snippet": "",
+                }
+            ],
+        )
+        assert ext_resp["answer_source"] == "extractive"
+        assert ext_resp["model"] is None
+        assert "[Contract.pdf, Page 1]" in ext_resp["answer"]
+        assert "የውሉዓላማ" in ext_resp["answer"]
+        assert "ከሰነዶችዎ የተገኙ በጣም ተዛማጅ ክፍሎች" in ext_resp["answer"]
+    finally:
+        config.ENABLE_LLM_ANSWERS = old_llm
+
+    # Meta 'answer in amharic' follow-up carries over previous question.
+    prior_hist = [
+        {"role": "user", "content": "የአከራዩ ግዴታዎች ምንድን ናቸው?"},
+        {"role": "assistant", "content": "The lessor must provide a qualified operator."},
+    ]
+    assert (
+        ai_service.rewrite_followup_query("can you answer in amaharic", history=prior_hist)
+        == "የአከራዩ ግዴታዎች ምንድን ናቸው?"
+    )
+
+    # Strong multilingual model (e.g. qwen3:4b) in auto mode locks output to Amharic
+    # and drops prior English assistant turns.
+    old_model = config.OLLAMA_MODEL
+    old_am_mode = config.AMHARIC_ANSWER_MODE
+    try:
+        config.OLLAMA_MODEL = "qwen3:4b"
+        config.AMHARIC_ANSWER_MODE = "auto"
+        _url, am_body = ai_service._build_chat_request(
+            "can you answer in amaharic",
+            cv_passages,
+            history=prior_hist,
+        )
+        assert [m["role"] for m in am_body["messages"]] == ["system", "user"]
+        assert "መልስ (በአማርኛ ብቻ):" in am_body["messages"][-1]["content"]
+        assert "የአከራዩ ግዴታዎች ምንድን ናቸው?" in am_body["messages"][-1]["content"]
+        assert am_body["options"]["repeat_penalty"] >= 1.1
+        assert am_body["options"]["num_predict"] >= 420
+        assert am_body["think"] is False
+
+        # Small model (e.g. gemma2:2b) in auto mode answers Amharic queries in clear English
+        # so replies stay accurate instead of looping in broken Amharic.
+        config.OLLAMA_MODEL = "gemma2:2b"
+        _url, en_body = ai_service._build_chat_request(
+            "የአከራዩ ግዴታዎች ምንድን ናቸው?",
+            cv_passages,
+        )
+        assert "Clear English answer:" in en_body["messages"][-1]["content"]
+        assert en_body["options"]["repeat_penalty"] >= 1.1
+        assert en_body["options"]["num_predict"] >= 360
+        assert "think" not in en_body
+    finally:
+        config.OLLAMA_MODEL = old_model
+        config.AMHARIC_ANSWER_MODE = old_am_mode
 
 
 def _build_docx_bytes(
@@ -955,6 +1040,7 @@ def test_option_a_hybrid_search_bytea_cache_rrf_and_isolation(
     monkeypatch.setattr(config, "ENABLE_HYBRID_SEARCH", True)
     monkeypatch.setattr(config, "ENABLE_VECTOR_SEARCH", False)
     monkeypatch.setattr(config, "EMBEDDING_MODEL", "nomic-embed-text")
+    monkeypatch.setattr(config, "EMBEDDING_DIM", 4)
     ai_service.clear_query_embedding_cache()
 
     # Deterministic 4-dim orthogonal embeddings simulating semantic meaning
@@ -1306,3 +1392,193 @@ def test_batch1_headers_headings_rewrite_rrf_and_conversations(
 
     assert client.delete(f"/conversations/{conv_id}").status_code == 200
     assert client.get(f"/conversations/{conv_id}").status_code == 404
+
+
+def test_phase1_scope_lock_no_fallback_clauses_spacing_warnings_and_guards(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pdf_utils import (
+        _analyze_text_quality,
+        _should_prefer_pdfplumber,
+        extract_and_chunk_pdf_report,
+    )
+
+    # 1. Scope lock: failed auto-scoped query must NOT leak hits from another document
+    up_mach = client.post(
+        "/upload",
+        files={
+            "file": (
+                "Machinery_Rental.pdf",
+                io.BytesIO(_build_pdf_bytes(["Article 1 Rental Purpose. Machinery lease terms."])),
+                "application/pdf",
+            )
+        },
+    )
+    assert up_mach.status_code == 201
+    mach_id = up_mach.json()["document"]["id"]
+
+    up_cost = client.post(
+        "/upload",
+        files={
+            "file": (
+                "Cost_Sheet.pdf",
+                io.BytesIO(_build_pdf_bytes(["Annual insurance premium is 45,000 ETB."])),
+                "application/pdf",
+            )
+        },
+    )
+    assert up_cost.status_code == 201
+
+    scoped_resp = client.post(
+        "/search",
+        json={"query": "what is the insurance premium in the machinery file?", "use_ai": True},
+    )
+    assert scoped_resp.status_code == 200
+    sdata = scoped_resp.json()
+    assert sdata["scoped_document_id"] == mach_id
+    assert sdata["scoped_filename"] == "Machinery_Rental.pdf"
+    assert sdata["results"] == []
+    assert sdata["used_fallback_context"] is False
+    assert "selected document" in sdata["answer"].lower()
+
+    # 2. Blind opening-page fallback must NOT fire for absent/unrelated questions
+    absent_am = client.post(
+        "/search",
+        json={"query": "የወሊድ ፈቃድ ስንት ቀን ነው?", "document_id": mach_id, "use_ai": True},
+    )
+    assert absent_am.status_code == 200
+    adata = absent_am.json()
+    assert adata["results"] == []
+    assert adata["used_fallback_context"] is False
+    assert "በተመረጠው ሰነድ ውስጥ" in adata["answer"]
+
+    # 3. Ambiguous filename scope returns clarification instead of mixing versions
+    up_mach2 = client.post(
+        "/upload",
+        files={
+            "file": (
+                "Machinery_V2.pdf",
+                io.BytesIO(_build_pdf_bytes(["Notice period is 14 days."])),
+                "application/pdf",
+            )
+        },
+    )
+    assert up_mach2.status_code == 201
+    ambig = client.post(
+        "/search",
+        json={"query": "what is the notice period in the machinery file?", "use_ai": True},
+    )
+    assert ambig.status_code == 200
+    amb_data = ambig.json()
+    assert amb_data["retrieval_mode"] == "ambiguous"
+    assert len(amb_data["ambiguous_documents"]) == 2
+    assert amb_data["results"] == []
+    assert "Multiple documents match" in amb_data["answer"]
+
+    # 4. Empty/image-only page warning
+    doc = fitz.open()
+    try:
+        p1 = doc.new_page(width=612, height=792)
+        p1.insert_textbox(fitz.Rect(50, 50, 560, 200), "Selectable contract text on page one.")
+        doc.new_page(width=612, height=792)  # Blank / image-only page 2
+        mixed_pdf = doc.tobytes()
+    finally:
+        doc.close()
+
+    pc, ch, report = extract_and_chunk_pdf_report(mixed_pdf)
+    assert pc == 2
+    assert len(ch) == 1
+    assert report["skipped_pages"] == [2]
+    assert any("no selectable text" in w.lower() for w in report["warnings"])
+
+    up_mixed = client.post(
+        "/upload",
+        files={"file": ("Mixed_Scan.pdf", io.BytesIO(mixed_pdf), "application/pdf")},
+    )
+    assert up_mixed.status_code == 201
+    assert up_mixed.json()["extraction_report"]["skipped_pages"] == [2]
+    assert up_mixed.json()["warnings"]
+
+    # 5. Structured Amharic clause chunking with cross-page article heading carry-over
+    from pdf_utils import _chunk_structured_page, _is_structured_document
+
+    pages_am = [
+        "አንቀፅ 1\nየውሉ ዓላማ\nይህ ውል ማሽነሪ ለመከራየት ነው።\nአንቀፅ 3\nየአከራይ ግዴታዎች\n3.4 የ7 ቀን ቅድሚያ ማስጠንቀቂያ በፅሑፍ ይሰጣል፡፡",
+        "3.12 አከራይ ለ24 ስዓት 2 ኦፕሬተር ማቅረብ አለበት፡፡",
+        "አንቀጽ 8\nውሉ ፀንቶ የሚቆይበት ጊዜ\n8.1 ይህ ውል ላልተወሰነ ጊዜ ይሆናል፡፡",
+    ]
+    assert _is_structured_document(pages_am) is True
+    active = ""
+    all_chunks: list[tuple[int, str]] = []
+    for pno, txt in enumerate(pages_am, start=1):
+        p_chunks, active = _chunk_structured_page(txt, active, chunk_size=1200, chunk_overlap=150)
+        for item in p_chunks:
+            all_chunks.append((pno, item))
+    assert any("አንቀፅ 1" in c and "የውሉ ዓላማ" in c for p, c in all_chunks if p == 1)
+    assert any("አንቀፅ 3" in c and "3.12" in c for p, c in all_chunks if p == 2)
+    assert any("አንቀጽ 8" in c and "8.1" in c for p, c in all_chunks if p == 3)
+
+    # 6. Spacing quality heuristic & collapsed-glyph corruption detection
+    unspaced = "ይህውልየተፈረመውተከራይለሚሰራውሥራአገልግሎትእንዲውልበአንቀፅላይባለውሰንጠረዥውስጥየተጠቀሰውንመሳሪያለመከራየትናአከራይምይህንኑለማከራየትነው፡፡"
+    spaced = "ይህ ውል የተፈረመው ተከራይ ለሚሰራው ሥራ አገልግሎት እንዲውል በአንቀፅ ላይ ባለው ሰንጠረዥ ውስጥ የተጠቀሰውን መሳሪያ ለመከራየትና አከራይም ይህንኑ ለማከራየት ነው፡፡"
+    assert _should_prefer_pdfplumber(unspaced, spaced) is True
+    assert _should_prefer_pdfplumber(spaced, "ይህ ውል") is False
+    garbled = "ይ" * 60 + "ቀ" * 40
+    assert _analyze_text_quality(garbled)["corrupted"] is True
+    assert _analyze_text_quality(spaced)["corrupted"] is False
+
+    # 7. Embedding truncate=False + dimension check + hybrid degradation warning
+    monkeypatch.setattr(config, "SEARCH_MODE", "ai")
+    monkeypatch.setattr(config, "ENABLE_HYBRID_SEARCH", True)
+    monkeypatch.setattr(config, "ENABLE_VECTOR_SEARCH", False)
+    monkeypatch.setattr(config, "EMBEDDING_DIM", 4)
+    monkeypatch.setattr(config, "EMBEDDING_MODEL", "fake-embed")
+    ai_service.clear_query_embedding_cache()
+
+    deg_resp = client.post(
+        "/search",
+        json={"query": "machinery lease", "use_ai": True},
+    )
+    assert deg_resp.status_code == 200
+    assert deg_resp.json()["retrieval_mode"] == "keyword"
+    assert deg_resp.json()["retrieval_warning"] == "embeddings_missing"
+
+    captured_embed: dict = {}
+
+    class _FakeEmbedResp:
+        def __init__(self, status_code: int, payload: dict):
+            self.status_code = status_code
+            self._payload = payload
+            self.text = json.dumps(payload)
+
+        def raise_for_status(self) -> None:
+            pass
+
+        def json(self) -> dict:
+            return self._payload
+
+    def _fake_embed_post(url: str, json: dict, timeout: float):
+        captured_embed["url"] = url
+        captured_embed["json"] = json
+        return _FakeEmbedResp(200, {"embeddings": [[1.0, 0.0, 0.0, 0.0]]})
+
+    monkeypatch.setattr(httpx, "post", _fake_embed_post)
+    vecs = ai_service.generate_embeddings(["hello world"])
+    assert captured_embed["json"]["truncate"] is False
+    assert len(vecs) == 1 and len(vecs[0]) == 4
+
+    with pytest.raises(ValueError, match="dimension mismatch"):
+        db.save_chunk_embeddings([(1, [1.0, 0.0])], model_name="fake-embed")
+
+    def _fake_bad_dim_post(url: str, json: dict, timeout: float):
+        return _FakeEmbedResp(200, {"embeddings": [[1.0, 0.0]]})
+
+    monkeypatch.setattr(httpx, "post", _fake_bad_dim_post)
+    with pytest.raises(ai_service.OllamaError, match="dimension mismatch"):
+        ai_service.generate_embeddings(["hello"])
+
+    # 8. reset_database() refuses to drop non-test databases without explicit force/env
+    monkeypatch.setattr(config, "DATABASE_URL", "postgresql://postgres@127.0.0.1:5433/pdf_search")
+    monkeypatch.delenv("ALLOW_DB_RESET", raising=False)
+    with pytest.raises(RuntimeError, match="Refusing to reset non-test database"):
+        db.reset_database()

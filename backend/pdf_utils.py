@@ -7,7 +7,10 @@ additional document parsers (DOCX, TXT, OCR) later without changing routes.
 from __future__ import annotations
 
 import hashlib
+import io
 import re
+import unicodedata
+from collections import Counter
 from pathlib import PurePath
 from typing import Any, Final
 
@@ -25,14 +28,20 @@ ETHIOPIC_RE = re.compile(r"[\u1200-\u137F\u1380-\u139F\u2D80-\u2DDF]")
 _ETHIOPIC_PUNCT_RE = re.compile(r"[።፣፤፥፦፧፨፡]+")
 
 _BULLET_LINE_RE = re.compile(r"^(?:[-*•▪◦●]|\d+[.)]|[A-Za-z][.)])\s+")
-_SENTENCE_END_RE = re.compile(r"[.!?:;።፧]$")
+_SENTENCE_END_RE = re.compile(r"(?:[.!?:;።፧]|፡፡)$")
 
 _HL_TOKEN_RE = re.compile(r"\[\[HL\]\](.*?)\[\[/HL\]\]", re.DOTALL)
 _HL_TAG_RE = re.compile(r"\[\[/?HL\]\]")
-# Split on English sentence punctuation (.!?) or Ethiopic sentence enders (።፧).
+# Split on English sentence punctuation (.!?) or Ethiopic sentence enders (።, ፧, ፡፡).
 _SENTENCE_BOUNDARY_RE = re.compile(
-    r"((?:[.!?][\"')\]]*)|(?:[።፧][\"')\]]*))(\s+)(?=(?:\[\[HL\]\])?(?:[A-Z0-9\"'(\[]|[\u1200-\u137F]))"
+    r"((?:[.!?][\"')\]]*)|(?:(?:።|፧|፡፡)[\"')\]]*))(\s+)(?=(?:\[\[HL\]\])?(?:[A-Z0-9\"'(\[]|[\u1200-\u137F]))"
 )
+_ETHIOPIC_ARTICLE_RE = re.compile(r"^አንቀ[ፅጽ]\s*\d+\b")
+_ENGLISH_ARTICLE_RE = re.compile(r"^(?:ARTICLE|SECTION|CHAPTER)\s+\d+\b", re.IGNORECASE)
+_NUMBERED_CLAUSE_RE = re.compile(r"^\d+\.\d+(?:\.\d+){0,2}\.?(?:\s|$)")
+_ETHIOPIC_RUN_RE = re.compile(r"[\u1200-\u137F]{18,}")
+_ALL_ETHIOPIC_RUNS_RE = re.compile(r"[\u1200-\u137F]+")
+_COLLAPSED_GLYPH_RATIO_THRESHOLD: Final[float] = 0.45
 _QUESTION_NUMERIC_RE = re.compile(
     r"(?:\b(?:how\s+many|how\s+much|how\s+long|how\s+often|number\s+of|percentage|percent|amount|when|date|deadline|duration)\b|ስንት|መቼ|ምን\s+ያህል|ቀናት|ብዛት)",
     re.IGNORECASE,
@@ -178,7 +187,7 @@ def normalize_page_text(raw_text: str) -> str:
         return ""
 
     # PostgreSQL TEXT columns reject NUL bytes.
-    text = raw_text.replace("\x00", "")
+    text = unicodedata.normalize("NFC", raw_text.replace("\x00", ""))
     text = text.replace("\r\n", "\n").replace("\r", "\n")
     # Collapse horizontal whitespace (tabs, form feeds, non-breaking spaces, repeated spaces).
     text = re.sub(r"[ \t\f\v\u00a0]+", " ", text)
@@ -230,19 +239,19 @@ def _find_best_split(text: str, start: int, end: int, chunk_size: int) -> int:
     if idx != -1:
         return min_split + idx
 
-    # 2. Sentence ending (Latin or Ethiopic ። / ፧) followed by space or newline
+    # 2. Sentence ending (Latin or Ethiopic ። / ፧ / ፡፡) followed by space or newline
     best_sentence = -1
-    for sep in (". ", "? ", "! ", ".\n", "?\n", "!\n", "። ", "።\n", "፧ ", "፧\n"):
+    for sep in (". ", "? ", "! ", ".\n", "?\n", "!\n", "። ", "።\n", "፧ ", "፧\n", "፡፡ ", "፡፡\n"):
         pos = window.rfind(sep)
         if pos != -1:
-            candidate = pos + 1  # Keep punctuation with the preceding chunk
+            candidate = pos + (2 if sep.startswith("፡፡") else 1)  # Keep punctuation with the preceding chunk
             if candidate > best_sentence:
                 best_sentence = candidate
     if best_sentence == -1:
-        for sep in ("።", "፧"):
+        for sep in ("።", "፧", "፡፡"):
             pos = window.rfind(sep)
             if pos != -1:
-                candidate = pos + 1
+                candidate = pos + len(sep)
                 if candidate > best_sentence:
                     best_sentence = candidate
     if best_sentence != -1:
@@ -334,6 +343,16 @@ _NUMBERED_HEADING_RE = re.compile(
 )
 
 
+def _is_article_heading(line: str) -> bool:
+    stripped = line.strip()
+    if not stripped or len(stripped) > 90:
+        return False
+    return bool(
+        _ETHIOPIC_ARTICLE_RE.match(stripped)
+        or _ENGLISH_ARTICLE_RE.match(stripped)
+    )
+
+
 def _is_standalone_heading(line: str) -> bool:
     """Return True if a single PDF line looks like a standalone section heading."""
     stripped = line.strip()
@@ -341,6 +360,8 @@ def _is_standalone_heading(line: str) -> bool:
         return False
     if "|" in stripped or "@" in stripped:
         return False
+    if _is_article_heading(stripped):
+        return True
     if _NUMBERED_HEADING_RE.match(stripped) and not _BULLET_LINE_RE.match(stripped):
         return True
     letters = [ch for ch in stripped if ch.isalpha()]
@@ -354,6 +375,274 @@ def _is_standalone_heading(line: str) -> bool:
     if stripped.endswith(":") and len(stripped.split()) <= 6:
         return True
     return False
+
+
+def _analyze_text_quality(text: str) -> dict[str, Any]:
+    """Measure spacing, invalid-char rate, and collapsed Ethiopic glyph corruption."""
+    raw = text or ""
+    if not raw.strip():
+        return {
+            "char_count": 0,
+            "word_count": 0,
+            "ethiopic_count": 0,
+            "digit_count": 0,
+            "long_ethiopic_runs": 0,
+            "max_ethiopic_run": 0,
+            "invalid_rate": 0.0,
+            "collapsed_glyph_ratio": 0.0,
+            "corrupted": False,
+            "unspaced": False,
+        }
+
+    eth_chars = [ch for ch in raw if "\u1200" <= ch <= "\u137F"]
+    eth_count = len(eth_chars)
+    digit_count = sum(1 for ch in raw if ch.isdigit())
+    word_count = len(raw.split())
+    runs = _ALL_ETHIOPIC_RUNS_RE.findall(raw)
+    max_eth_run = max((len(r) for r in runs), default=0)
+    long_eth_runs = len(_ETHIOPIC_RUN_RE.findall(raw))
+    invalid_count = sum(
+        1 for ch in raw if ch == "\ufffd" or (ord(ch) < 32 and ch not in "\n\r\t")
+    )
+    invalid_rate = invalid_count / max(len(raw), 1)
+    collapsed_ratio = 0.0
+    if eth_count >= 40:
+        counts = Counter(eth_chars)
+        collapsed_ratio = sum(c for _ch, c in counts.most_common(2)) / eth_count
+
+    corrupted = (eth_count >= 40 and collapsed_ratio >= _COLLAPSED_GLYPH_RATIO_THRESHOLD) or (
+        invalid_rate >= 0.05
+    )
+    unspaced = eth_count >= 60 and (long_eth_runs >= 2 or max_eth_run >= 26)
+    return {
+        "char_count": len(raw.strip()),
+        "word_count": word_count,
+        "ethiopic_count": eth_count,
+        "digit_count": digit_count,
+        "long_ethiopic_runs": long_eth_runs,
+        "max_ethiopic_run": max_eth_run,
+        "invalid_rate": invalid_rate,
+        "collapsed_glyph_ratio": collapsed_ratio,
+        "corrupted": corrupted,
+        "unspaced": unspaced,
+    }
+
+
+def _extract_pdfplumber_page_text(pl_page: Any, x_tolerance: float = 1.8) -> str:
+    """Extract page text via pdfplumber preserving word gaps and explicit table cells."""
+    detected_tables: list[Any] = []
+    try:
+        detected_tables = [t for t in (pl_page.find_tables() or []) if getattr(t, "bbox", None)]
+    except Exception:
+        detected_tables = []
+
+    if not detected_tables:
+        return pl_page.extract_text(x_tolerance=x_tolerance) or ""
+
+    table_bboxes = [t.bbox for t in detected_tables]
+
+    def _outside_tables(obj: dict[str, Any]) -> bool:
+        if obj.get("object_type") != "char":
+            return True
+        cx = (float(obj.get("x0", 0.0)) + float(obj.get("x1", 0.0))) / 2.0
+        cy = (float(obj.get("top", 0.0)) + float(obj.get("bottom", 0.0))) / 2.0
+        for x0, top, x1, bottom in table_bboxes:
+            if x0 <= cx <= x1 and top <= cy <= bottom:
+                return False
+        return True
+
+    items: list[tuple[float, str]] = []
+    try:
+        non_table_page = pl_page.filter(_outside_tables)
+        body_text = non_table_page.extract_text(x_tolerance=x_tolerance) or ""
+        # Place body lines in vertical order alongside tables using bbox top when available.
+        lines_with_top = non_table_page.extract_text_lines(x_tolerance=x_tolerance) or []
+        if lines_with_top:
+            for ln in lines_with_top:
+                txt = str(ln.get("text") or "").strip()
+                if txt:
+                    items.append((float(ln.get("top", 0.0)), txt))
+        elif body_text.strip():
+            items.append((0.0, body_text.strip()))
+    except Exception:
+        plain = pl_page.extract_text(x_tolerance=x_tolerance) or ""
+        if plain.strip():
+            items.append((0.0, plain.strip()))
+
+    for table in detected_tables:
+        try:
+            rows = table.extract()
+        except Exception:
+            continue
+        row_lines: list[str] = []
+        for row in rows or []:
+            cells = [re.sub(r"\s+", " ", str(c or "")).strip() for c in row]
+            if any(cells):
+                row_lines.append(" | ".join(cells))
+        if row_lines:
+            items.append((float(table.bbox[1]), "\n".join(row_lines)))
+
+    if not items:
+        return pl_page.extract_text(x_tolerance=x_tolerance) or ""
+
+    items.sort(key=lambda pair: pair[0])
+    return "\n".join(text for _top, text in items)
+
+
+def _should_prefer_pdfplumber(fitz_text: str, plumber_text: str) -> bool:
+    """Choose pdfplumber when it keeps comparable content with better word spacing."""
+    q_fitz = _analyze_text_quality(fitz_text)
+    q_plumb = _analyze_text_quality(plumber_text)
+    if q_plumb["char_count"] == 0:
+        return False
+    if q_fitz["char_count"] == 0:
+        return True
+    if q_plumb["invalid_rate"] > q_fitz["invalid_rate"] + 0.01:
+        return False
+    if q_fitz["ethiopic_count"] >= 20 and q_plumb["ethiopic_count"] < int(q_fitz["ethiopic_count"] * 0.90):
+        return False
+    if q_fitz["digit_count"] >= 5 and q_plumb["digit_count"] < int(q_fitz["digit_count"] * 0.90):
+        return False
+    if q_plumb["long_ethiopic_runs"] < q_fitz["long_ethiopic_runs"]:
+        return True
+    if q_fitz["max_ethiopic_run"] >= 16 and q_plumb["max_ethiopic_run"] <= q_fitz["max_ethiopic_run"] - 6:
+        return True
+    if (
+        (q_fitz["unspaced"] or q_fitz["long_ethiopic_runs"] >= 1)
+        and q_plumb["word_count"] >= max(q_fitz["word_count"] + 10, int(q_fitz["word_count"] * 1.25))
+    ):
+        return True
+    return False
+
+
+def _is_structured_document(pages: list[str]) -> bool:
+    """Return True if pages clearly follow article / numbered-clause structure."""
+    article_hits = 0
+    clause_hits = 0
+    for page_text in pages:
+        for raw_line in page_text.splitlines():
+            line = raw_line.strip()
+            if _is_article_heading(line):
+                article_hits += 1
+            elif _NUMBERED_CLAUSE_RE.match(line):
+                clause_hits += 1
+    return clause_hits >= 2 or article_hits >= 2
+
+
+def _chunk_structured_page(
+    page_text: str,
+    active_article_title: str,
+    *,
+    chunk_size: int,
+    chunk_overlap: int,
+) -> tuple[list[str], str]:
+    """Split a structured contract/policy page into article- and clause-aware chunks.
+
+    Carries `active_article_title` across page breaks so clauses like 3.7-3.12 or
+    8.1 retain their article context in compact, self-contained chunks.
+    """
+    lines = [ln.strip() for ln in page_text.replace("\r\n", "\n").replace("\r", "\n").split("\n")]
+    # Drop blank padding lines at edges; keep single blank lines inside prose.
+    blocks: list[str] = []
+    current_lines: list[str] = []
+    article_title = active_article_title
+
+    def _flush_block() -> None:
+        nonlocal current_lines
+        if not current_lines:
+            return
+        text = "\n".join(current_lines).strip()
+        if text:
+            blocks.append(text)
+        current_lines = []
+
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        if not line:
+            # Keep table rows contiguous inside the current article block.
+            if current_lines and "|" in current_lines[-1]:
+                i += 1
+                continue
+            i += 1
+            continue
+
+        # Article header (e.g., "አንቀፅ 1" / "አንቀጽ 8" / "ARTICLE 2")
+        if _is_article_heading(line):
+            _flush_block()
+            title_parts = [line]
+            # Merge a bare article number line with its short title line immediately below.
+            rest = re.sub(r"^(?:አንቀ[ፅጽ]|ARTICLE|SECTION|CHAPTER)\s*\d+\s*[:.\-–]?\s*", "", line, flags=re.IGNORECASE).strip()
+            if not rest and i + 1 < len(lines) and lines[i + 1]:
+                next_line = lines[i + 1]
+                if (
+                    len(next_line) <= 72
+                    and not _NUMBERED_CLAUSE_RE.match(next_line)
+                    and not _is_article_heading(next_line)
+                    and "|" not in next_line
+                    and not next_line.endswith(("።", "፡፡"))
+                ):
+                    title_parts.append(next_line)
+                    i += 1
+            article_title = " ".join(title_parts).strip()
+            current_lines = [article_title]
+            i += 1
+            continue
+
+        # Numbered clause (e.g., "2.1 ...", "3.4 ...", "8.1 ...")
+        if _NUMBERED_CLAUSE_RE.match(line):
+            _flush_block()
+            if article_title:
+                current_lines = [article_title, line]
+            else:
+                current_lines = [line]
+            i += 1
+            continue
+
+        # Continuation line inside current clause / preamble / article table
+        current_lines.append(line)
+        i += 1
+
+    _flush_block()
+
+    # Drop lone article-header blocks when the next block on the same page already carries that title.
+    compacted: list[str] = []
+    for idx, blk in enumerate(blocks):
+        lines_in_blk = [ln for ln in blk.splitlines() if ln.strip()]
+        if (
+            len(lines_in_blk) == 1
+            and _is_article_heading(lines_in_blk[0])
+            and idx + 1 < len(blocks)
+            and blocks[idx + 1].startswith(lines_in_blk[0])
+        ):
+            continue
+        compacted.append(blk)
+
+    chunks: list[str] = []
+    for blk in compacted:
+        normalized = normalize_page_text(blk)
+        if not normalized:
+            continue
+        if len(normalized) <= chunk_size:
+            chunks.append(normalized)
+        else:
+            first_line = normalized.splitlines()[0].strip()
+            sub_chunks = chunk_text(
+                normalized,
+                chunk_size=chunk_size,
+                chunk_overlap=chunk_overlap,
+            )
+            for s_idx, piece in enumerate(sub_chunks):
+                if (
+                    s_idx > 0
+                    and first_line
+                    and _is_article_heading(first_line)
+                    and first_line.lower() not in piece[:120].lower()
+                ):
+                    piece = f"[{first_line}]\n{piece}"
+                chunks.append(piece)
+
+    return chunks, article_title
 
 
 def _extract_page_text_with_tables(page: fitz.Page) -> str:
@@ -474,73 +763,182 @@ def _detect_heading_in_text(text: str) -> str | None:
     return None
 
 
-def extract_and_chunk_pdf(
+def extract_and_chunk_pdf_report(
     file_bytes: bytes,
     chunk_size: int = CHUNK_SIZE,
     chunk_overlap: int = CHUNK_OVERLAP,
-) -> tuple[int, list[dict[str, int | str]]]:
-    """Extract text and tables page-by-page using PyMuPDF and return (page_count, chunks).
+) -> tuple[int, list[dict[str, int | str]], dict[str, Any]]:
+    """Extract PDF text/tables with spacing quality checks and clause-aware chunking.
 
-    Also strips repeated running headers/footers on multi-page PDFs and prefixes
-    continuation chunks with their active section heading for better retrieval.
+    Returns (page_count, chunks, report) where report tracks skipped/image-only pages,
+    low-quality/corrupted pages, which extractor was selected, and user warnings.
     """
     try:
         doc = fitz.open(stream=file_bytes, filetype="pdf")
     except Exception as exc:
         raise InvalidPDFError("Unable to open PDF. The file may be corrupted or invalid.") from exc
 
+    plumber_pdf: Any = None
     try:
         if doc.is_encrypted:
             raise InvalidPDFError("Encrypted or password-protected PDFs are not supported.")
 
         page_count = doc.page_count
         raw_pages: list[str] = []
-        for page in doc:
-            raw_pages.append(_extract_page_text_with_tables(page))
+        used_pdfplumber_pages: list[int] = []
+        low_quality_pages: list[int] = []
+        corrupted_pages: list[int] = []
+        warnings: list[str] = []
+
+        for page_number, page in enumerate(doc, start=1):
+            fitz_text = _extract_page_text_with_tables(page)
+            chosen_text = fitz_text
+            fitz_q = _analyze_text_quality(fitz_text)
+
+            # Consult pdfplumber when PyMuPDF produces unspaced Ethiopic runs or weak text.
+            if fitz_q["unspaced"] or fitz_q["long_ethiopic_runs"] >= 1 or fitz_q["corrupted"]:
+                if plumber_pdf is None:
+                    try:
+                        import pdfplumber
+
+                        plumber_pdf = pdfplumber.open(io.BytesIO(file_bytes))
+                    except Exception:
+                        plumber_pdf = False
+                if plumber_pdf and page_number - 1 < len(plumber_pdf.pages):
+                    try:
+                        pl_text = _extract_pdfplumber_page_text(
+                            plumber_pdf.pages[page_number - 1],
+                            x_tolerance=1.8,
+                        )
+                        if _should_prefer_pdfplumber(fitz_text, pl_text):
+                            chosen_text = pl_text
+                            used_pdfplumber_pages.append(page_number)
+                    except Exception:
+                        pass
+
+            chosen_q = _analyze_text_quality(chosen_text)
+            if chosen_q["corrupted"]:
+                corrupted_pages.append(page_number)
+                low_quality_pages.append(page_number)
+            elif chosen_q["unspaced"]:
+                low_quality_pages.append(page_number)
+
+            raw_pages.append(chosen_text)
 
         stripped_pages = _strip_repeating_headers_footers(raw_pages)
+        structured = _is_structured_document(stripped_pages)
+        skipped_pages: list[int] = []
         chunks: list[dict[str, int | str]] = []
         active_heading: str | None = None
+        active_article_title = ""
 
         for page_number, raw_text in enumerate(stripped_pages, start=1):
-            normalized = normalize_page_text(raw_text)
-            if not normalized:
+            if not (raw_text or "").strip():
+                skipped_pages.append(page_number)
                 continue
 
-            page_chunks = chunk_text(
-                normalized,
-                chunk_size=chunk_size,
-                chunk_overlap=chunk_overlap,
-            )
-            for chunk_index, content in enumerate(page_chunks):
-                heading_in_chunk = _detect_heading_in_text(content)
-                if (
-                    active_heading
-                    and not heading_in_chunk
-                    and active_heading.lower() not in content[:120].lower()
-                    and chunk_index > 0
-                ):
-                    content = f"[{active_heading}]\n{content}"
-                if heading_in_chunk:
-                    active_heading = heading_in_chunk
-
-                chunks.append(
-                    {
-                        "page_number": page_number,
-                        "chunk_index": chunk_index,
-                        "content": content,
-                    }
+            if structured:
+                page_chunks, active_article_title = _chunk_structured_page(
+                    raw_text,
+                    active_article_title,
+                    chunk_size=chunk_size,
+                    chunk_overlap=chunk_overlap,
                 )
+                if not page_chunks:
+                    skipped_pages.append(page_number)
+                    continue
+                for chunk_index, content in enumerate(page_chunks):
+                    chunks.append(
+                        {
+                            "page_number": page_number,
+                            "chunk_index": chunk_index,
+                            "content": content,
+                        }
+                    )
+            else:
+                normalized = normalize_page_text(raw_text)
+                if not normalized:
+                    skipped_pages.append(page_number)
+                    continue
+
+                page_chunks = chunk_text(
+                    normalized,
+                    chunk_size=chunk_size,
+                    chunk_overlap=chunk_overlap,
+                )
+                for chunk_index, content in enumerate(page_chunks):
+                    heading_in_chunk = _detect_heading_in_text(content)
+                    if (
+                        active_heading
+                        and not heading_in_chunk
+                        and active_heading.lower() not in content[:120].lower()
+                        and chunk_index > 0
+                    ):
+                        content = f"[{active_heading}]\n{content}"
+                    if heading_in_chunk:
+                        active_heading = heading_in_chunk
+
+                    chunks.append(
+                        {
+                            "page_number": page_number,
+                            "chunk_index": chunk_index,
+                            "content": content,
+                        }
+                    )
     except PDFProcessingError:
         raise
     except Exception as exc:
         raise InvalidPDFError("Failed to read text from PDF. The file may be corrupted.") from exc
     finally:
+        if plumber_pdf and plumber_pdf is not False:
+            try:
+                plumber_pdf.close()
+            except Exception:
+                pass
         doc.close()
 
     if not chunks:
         raise EmptyPDFTextError()
 
+    if skipped_pages:
+        pages_str = ", ".join(str(p) for p in skipped_pages[:10])
+        warnings.append(
+            f"Page(s) {pages_str} contained no selectable text (may be scanned or image-only; OCR is required)."
+        )
+    if corrupted_pages:
+        pages_str = ", ".join(str(p) for p in corrupted_pages[:10])
+        warnings.append(
+            f"Page(s) {pages_str} appear to have broken font encoding (collapsed or garbled characters). "
+            "Re-export with a Unicode font or upload the original .docx."
+        )
+    elif low_quality_pages:
+        pages_str = ", ".join(str(p) for p in low_quality_pages[:10])
+        warnings.append(
+            f"Page(s) {pages_str} contain long unspaced Amharic text runs that may lower search accuracy."
+        )
+
+    report: dict[str, Any] = {
+        "skipped_pages": skipped_pages,
+        "low_quality_pages": low_quality_pages,
+        "corrupted_pages": corrupted_pages,
+        "pdfplumber_pages": used_pdfplumber_pages,
+        "structured_clauses": structured,
+        "warnings": warnings,
+    }
+    return page_count, chunks, report
+
+
+def extract_and_chunk_pdf(
+    file_bytes: bytes,
+    chunk_size: int = CHUNK_SIZE,
+    chunk_overlap: int = CHUNK_OVERLAP,
+) -> tuple[int, list[dict[str, int | str]]]:
+    """Extract text and tables page-by-page and return (page_count, chunks)."""
+    page_count, chunks, _report = extract_and_chunk_pdf_report(
+        file_bytes,
+        chunk_size=chunk_size,
+        chunk_overlap=chunk_overlap,
+    )
     return page_count, chunks
 
 

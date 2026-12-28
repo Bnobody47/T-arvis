@@ -12,9 +12,11 @@ from __future__ import annotations
 
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
+import os
 import re
 import threading
 from typing import Any, Optional
+from urllib.parse import urlparse
 
 import numpy as np
 import psycopg
@@ -374,8 +376,22 @@ def init_db() -> None:
                 init_ai_schema(conn)
 
 
-def reset_database() -> None:
-    """Drop and recreate all tables cleanly (useful when migrating from pgvector)."""
+def _database_name_from_url(url: str) -> str:
+    parsed = urlparse(url or "")
+    return parsed.path.lstrip("/").strip()
+
+
+def reset_database(*, force: bool = False) -> None:
+    """Drop and recreate all tables cleanly (guarded against accidental non-test wipes)."""
+    db_name = _database_name_from_url(config.DATABASE_URL)
+    allow_env = os.getenv("ALLOW_DB_RESET", "").strip() == "1"
+    is_test_db = "test" in db_name.lower()
+    if not (force or allow_env or is_test_db):
+        raise RuntimeError(
+            f"Refusing to reset non-test database {db_name!r}. "
+            "Use a database name containing 'test', set ALLOW_DB_RESET=1, "
+            "or pass force=True explicitly."
+        )
     with get_connection() as conn:
         with conn.transaction():
             with conn.cursor() as cur:
@@ -498,15 +514,22 @@ def save_document_with_chunks(
                             )
                         else:
                             model_name = embedding_model or config.EMBEDDING_MODEL
-                            local_rows = [
-                                {
-                                    "chunk_id": chunk_id,
-                                    "model_name": model_name,
-                                    "dim": len(vec),
-                                    "vector": encode_vector(vec),
-                                }
-                                for chunk_id, vec in zip(chunk_ids, embeddings)
-                            ]
+                            expected_dim = int(config.EMBEDDING_DIM)
+                            local_rows = []
+                            for chunk_id, vec in zip(chunk_ids, embeddings):
+                                if len(vec) != expected_dim:
+                                    raise ValueError(
+                                        f"Embedding dimension mismatch for {model_name}: "
+                                        f"got {len(vec)}, expected {expected_dim}."
+                                    )
+                                local_rows.append(
+                                    {
+                                        "chunk_id": chunk_id,
+                                        "model_name": model_name,
+                                        "dim": len(vec),
+                                        "vector": encode_vector(vec),
+                                    }
+                                )
                             cur.executemany(
                                 """
                                 INSERT INTO chunk_embeddings_local (chunk_id, model_name, dim, vector)
@@ -952,15 +975,22 @@ def save_chunk_embeddings(
     """Upsert L2-normalized float32 embeddings into chunk_embeddings_local."""
     if not chunk_vectors:
         return 0
-    rows = [
-        {
-            "chunk_id": int(chunk_id),
-            "model_name": model_name,
-            "dim": len(vec),
-            "vector": encode_vector(vec),
-        }
-        for chunk_id, vec in chunk_vectors
-    ]
+    expected_dim = int(config.EMBEDDING_DIM)
+    rows = []
+    for chunk_id, vec in chunk_vectors:
+        if len(vec) != expected_dim:
+            raise ValueError(
+                f"Embedding dimension mismatch for {model_name}: "
+                f"got {len(vec)}, expected {expected_dim}."
+            )
+        rows.append(
+            {
+                "chunk_id": int(chunk_id),
+                "model_name": model_name,
+                "dim": len(vec),
+                "vector": encode_vector(vec),
+            }
+        )
     with get_connection() as conn:
         with conn.transaction():
             with conn.cursor() as cur:
