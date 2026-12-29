@@ -26,7 +26,7 @@ from tarvis.core.config import CHUNK_OVERLAP, CHUNK_SIZE, ENABLE_OCR, MAX_FILE_S
 PDF_MAGIC_BYTES: Final[bytes] = b"%PDF-"
 EMPTY_PDF_MESSAGE: Final[str] = (
     "No selectable text found in this PDF. "
-    "Scanned PDFs require OCR (coming in a later version)."
+    "If it is a scan, text recognition is switched off or could not read it."
 )
 
 ETHIOPIC_RE = re.compile(r"[\u1200-\u137F\u1380-\u139F\u2D80-\u2DDF]")
@@ -295,18 +295,61 @@ def _snap_overlap_start(text: str, raw_start: int, floor_start: int, limit: int)
     return pos
 
 
+def split_table(rows: list[str], max_chars: int) -> list[str]:
+    """Split between rows and repeat the column names, so every part makes sense by itself."""
+    parts: list[str] = []
+    header, current = rows[0], [rows[0]]
+    for row in rows[1:]:
+        if sum(map(len, current)) + len(current) + len(row) > max_chars and len(current) > 1:
+            parts.append("\n".join(current))
+            current = [header, row] if len(header) + len(row) < max_chars else [row]
+        else:
+            current.append(row)
+    return [*parts, "\n".join(current)]
+
+
+_TABLE_RE = re.compile(r"(?:^[^\n]*\|[^\n]*(?:\n|\Z)){3,}", re.MULTILINE)
+
+
 def chunk_text(
     text: str,
     chunk_size: int = CHUNK_SIZE,
     chunk_overlap: int = CHUNK_OVERLAP,
 ) -> list[str]:
-    """Split normalized text into overlapping chunks preferring sentence boundaries."""
+    """Split normalized text into chunks: tables between rows, the rest preferring sentence ends."""
     cleaned = text.strip()
     if not cleaned:
         return []
     if len(cleaned) <= chunk_size:
         return [cleaned]
 
+    chunks: list[str] = []
+    prose, position = "", 0
+    for table in _TABLE_RE.finditer(cleaned):
+        before = cleaned[position : table.start()].strip()
+        if prose and len(prose) + len(before) + 2 > chunk_size:
+            chunks.append(prose)
+            prose = ""
+        before = f"{prose}\n\n{before}".strip()
+        prose, position = "", table.end()
+        parts = split_table(table.group().strip().split("\n"), chunk_size)
+        pieces = _chunk_prose(before, chunk_size, chunk_overlap)
+        # The words just before a table usually say what it is about.
+        if pieces and len(pieces[-1]) + len(parts[0]) + 2 <= chunk_size:
+            parts[0] = f"{pieces.pop()}\n\n{parts[0]}"
+        chunks += pieces
+        # The last part may still have room for the text that follows.
+        if len(parts[-1]) < chunk_size // 2:
+            prose = parts.pop()
+        chunks += parts
+    rest = cleaned[position:].strip()
+    if prose and len(prose) + len(rest) + 2 > chunk_size:
+        chunks.append(prose)
+        prose = ""
+    return chunks + _chunk_prose(f"{prose}\n\n{rest}".strip(), chunk_size, chunk_overlap)
+
+
+def _chunk_prose(cleaned: str, chunk_size: int, chunk_overlap: int) -> list[str]:
     chunks: list[str] = []
     start = 0
     total_len = len(cleaned)
@@ -534,15 +577,17 @@ def _chunk_structured_page(
     *,
     chunk_size: int,
     chunk_overlap: int,
-) -> tuple[list[str], str]:
+) -> tuple[list[tuple[str, str]], str]:
     """Split a structured contract/policy page into article- and clause-aware chunks.
 
     Carries `active_article_title` across page breaks so clauses like 3.7-3.12 or
     8.1 retain their article context in compact, self-contained chunks.
+
+    Returns ([(article title, text)], the article still open at the end of the page).
     """
     lines = [ln.strip() for ln in page_text.replace("\r\n", "\n").replace("\r", "\n").split("\n")]
     # Drop blank padding lines at edges; keep single blank lines inside prose.
-    blocks: list[str] = []
+    blocks: list[tuple[str, str]] = []
     current_lines: list[str] = []
     article_title = active_article_title
 
@@ -552,7 +597,7 @@ def _chunk_structured_page(
             return
         text = "\n".join(current_lines).strip()
         if text:
-            blocks.append(text)
+            blocks.append((article_title, text))
         current_lines = []
 
     i = 0
@@ -605,25 +650,25 @@ def _chunk_structured_page(
     _flush_block()
 
     # Drop lone article-header blocks when the next block on the same page already carries that title.
-    compacted: list[str] = []
-    for idx, blk in enumerate(blocks):
+    compacted: list[tuple[str, str]] = []
+    for idx, (title, blk) in enumerate(blocks):
         lines_in_blk = [ln for ln in blk.splitlines() if ln.strip()]
         if (
             len(lines_in_blk) == 1
             and _is_article_heading(lines_in_blk[0])
             and idx + 1 < len(blocks)
-            and blocks[idx + 1].startswith(lines_in_blk[0])
+            and blocks[idx + 1][1].startswith(lines_in_blk[0])
         ):
             continue
-        compacted.append(blk)
+        compacted.append((title, blk))
 
-    chunks: list[str] = []
-    for blk in compacted:
+    chunks: list[tuple[str, str]] = []
+    for title, blk in compacted:
         normalized = normalize_page_text(blk)
         if not normalized:
             continue
         if len(normalized) <= chunk_size:
-            chunks.append(normalized)
+            chunks.append((title, normalized))
         else:
             first_line = normalized.splitlines()[0].strip()
             sub_chunks = chunk_text(
@@ -639,9 +684,68 @@ def _chunk_structured_page(
                     and first_line.lower() not in piece[:120].lower()
                 ):
                     piece = f"[{first_line}]\n{piece}"
-                chunks.append(piece)
+                chunks.append((title, piece))
 
     return chunks, article_title
+
+
+def _text_with_open_tables(page: fitz.Page) -> str:
+    """Page text where columns that are only lined up, without drawn borders, become table rows.
+
+    Read cell by cell, the last number of one row would otherwise run into the name of the next row.
+    """
+    plain = page.get_text("text")
+    lines = [
+        (fitz.Rect(line["bbox"]), " ".join("".join(s["text"] for s in line["spans"]).split()), block_no)
+        for block_no, block in enumerate(page.get_text("dict")["blocks"])
+        for line in block.get("lines", [])
+    ]
+    lines = [line for line in lines if line[1]]
+    rows: list[list[int]] = []  # indexes of the lines on one height, left to right
+    for i in sorted(range(len(lines)), key=lambda n: (lines[n][0].y0 + lines[n][0].y1) / 2):
+        rect = lines[i][0]
+        last = lines[rows[-1][0]][0] if rows else None
+        if last is not None and abs((rect.y0 + rect.y1) - (last.y0 + last.y1)) < 0.6 * min(rect.height, last.height):
+            rows[-1].append(i)
+        else:
+            rows.append([i])
+    for row in rows:
+        row.sort(key=lambda n: lines[n][0].x0)
+
+    def is_table_row(row: list[int]) -> bool:
+        gaps = [lines[b][0].x0 - lines[a][0].x1 for a, b in zip(row, row[1:], strict=False)]
+        return len(row) >= 3 and min(gaps) > 5 and sum(len(lines[n][1]) for n in row) / len(row) <= 25
+
+    tables: list[list[list[int]]] = []
+    current: list[list[int]] = []
+    for row in [*rows, []]:
+        if row and is_table_row(row):
+            current.append(row)
+        else:
+            if len(current) >= 3:
+                tables.append(current)
+            current = []
+    if not tables:
+        return plain
+
+    used = {n for table in tables for row in table for n in row}
+    items = [
+        (lines[table[0][0]][0].y0, "\n".join(" | ".join(lines[n][1] for n in row) for row in table))
+        for table in tables
+    ]
+    blocks: dict[int, list[int]] = {}
+    for n, (_rect, _text, block_no) in enumerate(lines):
+        if n not in used:
+            blocks.setdefault(block_no, []).append(n)
+    table_tops = [top for top, _ in items]
+    for members in blocks.values():
+        # A block can start above a table and go on below it.
+        groups: dict[int, list[int]] = {}
+        for n in members:
+            groups.setdefault(sum(top < lines[n][0].y0 for top in table_tops), []).append(n)
+        items += [(lines[g[0]][0].y0, "\n".join(lines[n][1] for n in g)) for g in groups.values()]
+    items.sort(key=lambda item: item[0])
+    return "\n\n".join(text for _top, text in items)
 
 
 def _extract_page_text_with_tables(page: fitz.Page) -> str:
@@ -656,7 +760,7 @@ def _extract_page_text_with_tables(page: fitz.Page) -> str:
             detected_tables = []
 
     if not detected_tables:
-        return page.get_text("text")
+        return _text_with_open_tables(page)
 
     items: list[tuple[float, str]] = []
     table_rects = [fitz.Rect(t.bbox) for t in detected_tables]
@@ -829,6 +933,17 @@ def _detect_heading_in_text(text: str) -> str | None:
     return None
 
 
+def _looks_scanned(page: Any, text: str) -> bool:
+    """No text at all, or hardly any on a page that is mostly a picture."""
+    length = len("".join((text or "").split()))
+    if length == 0:
+        return True
+    if length > 200:
+        return False
+    pictures = [fitz.Rect(info["bbox"]) & page.rect for info in page.get_image_info()]
+    return sum(abs(p.get_area()) for p in pictures if not p.is_empty) > 0.5 * abs(page.rect.get_area())
+
+
 def extract_and_chunk_pdf_report(
     file_bytes: bytes,
     chunk_size: int = CHUNK_SIZE,
@@ -861,13 +976,13 @@ def extract_and_chunk_pdf_report(
             chosen_text = fitz_text
             fitz_q = _analyze_text_quality(fitz_text)
 
-            # Optional local OCR hook when a page has zero selectable text.
-            if not (chosen_text or "").strip() and ENABLE_OCR:
+            # Scanned pages. Scanner apps often stamp a line of real text on them.
+            if ENABLE_OCR and _looks_scanned(page, chosen_text):
                 try:
                     from tarvis.ingestion import ocr
 
                     ocr_text = ocr.ocr_pdf_page(page)
-                    if ocr_text.strip():
+                    if len(ocr_text.strip()) > len(chosen_text.strip()):
                         chosen_text = ocr_text
                         fitz_q = _analyze_text_quality(chosen_text)
                 except Exception:
@@ -925,19 +1040,13 @@ def extract_and_chunk_pdf_report(
                 if not page_chunks:
                     skipped_pages.append(page_number)
                     continue
-                for chunk_index, content in enumerate(page_chunks):
-                    first_line = content.splitlines()[0].strip() if content else ""
-                    sec_title = (
-                        first_line
-                        if first_line and _is_article_heading(first_line)
-                        else (active_article_title or None)
-                    )
+                for chunk_index, (title, content) in enumerate(page_chunks):
                     chunks.append(
                         build_chunk_record(
                             page_number=page_number,
                             chunk_index=chunk_index,
                             content=content,
-                            section_title=sec_title,
+                            section_title=title or None,
                             extraction_version=PDF_EXTRACTION_VERSION,
                         )
                     )
