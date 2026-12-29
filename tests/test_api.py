@@ -1,44 +1,33 @@
-"""End-to-end verification tests for the keyword-only PDF Search app.
-
-Requires DATABASE_URL to point at a writable PostgreSQL database (no pgvector
-and no Ollama required).
-"""
+"""End-to-end tests of reading, search and answers. Ollama is always faked."""
 
 from __future__ import annotations
 
 import io
 import json
-import os
-import sys
 import zipfile
-from pathlib import Path
 
-import fitz  # PyMuPDF
+import pymupdf as fitz
 import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-os.environ.setdefault("SEARCH_MODE", "keyword")
-os.environ.setdefault("ENABLE_LLM_ANSWERS", "true")
-os.environ.setdefault("AMHARIC_ANSWER_MODE", "auto")
-os.environ.setdefault("ENABLE_RESPONSE_VALIDATION", "true")
-
-BACKEND_DIR = Path(__file__).resolve().parent.parent / "backend"
-if str(BACKEND_DIR) not in sys.path:
-    sys.path.insert(0, str(BACKEND_DIR))
-
-import ai_service  # noqa: E402
-import config  # noqa: E402
-import db  # noqa: E402
-import fact_extractor  # noqa: E402
-from main import app  # noqa: E402
-from pdf_utils import (  # noqa: E402
+from support import drain_queue, upload_file
+from tarvis.ai import http as ollama_http
+from tarvis.ai import service as ai_service
+from tarvis.core import config
+from tarvis.db import passages, users
+from tarvis.db.pool import get_connection
+from tarvis.db.schema import reset_database
+from tarvis.db.vectors import get_vector_coverage, save_chunk_embeddings
+from tarvis.ingestion.pdf import (
     EMPTY_PDF_MESSAGE,
     _strip_repeating_headers_footers,
     chunk_text,
     extract_and_chunk_pdf,
     extract_best_snippet,
 )
+from tarvis.nlp import fact_extractor
+from tarvis.retrieval.fusion import fuse_hybrid_results
 
 
 def _build_pdf_bytes(pages: list[str]) -> bytes:
@@ -65,18 +54,10 @@ def _build_blank_pdf_bytes() -> bytes:
         doc.close()
 
 
-@pytest.fixture()
-def client() -> TestClient:
-    """Reset the test database cleanly and yield a FastAPI TestClient."""
-    db.reset_database()
-    with TestClient(app) as test_client:
-        yield test_client
-
-
 def test_health_keyword_mode_without_ai(client: TestClient) -> None:
     response = client.get("/health")
     assert response.status_code == 200
-    assert response.json() == {"status": "ok", "mode": "keyword"}
+    assert response.json() == {"status": "ok", "mode": "keyword", "auth_enabled": False}
     assert config.SEARCH_MODE == "keyword"
     assert config.MAX_FILE_SIZE_MB == 25
     assert config.CHUNK_SIZE == 1200
@@ -85,7 +66,7 @@ def test_health_keyword_mode_without_ai(client: TestClient) -> None:
 
 
 def test_schema_has_fts_table_generated_column_and_gin_index(client: TestClient) -> None:
-    with db.get_connection() as conn:
+    with get_connection() as conn:
         with conn.cursor() as cur:
             # Confirm documents & chunks exist and pgvector is NOT installed/required
             cur.execute(
@@ -128,9 +109,9 @@ def test_schema_has_fts_table_generated_column_and_gin_index(client: TestClient)
             assert idx is not None
             assert "using gin" in idx["indexdef"].lower()
 
-            # Confirm pgvector extension is NOT required or created
+            # The shared vector index comes from the pgvector extension
             cur.execute("SELECT extname FROM pg_extension WHERE extname = 'vector';")
-            assert cur.fetchone() is None
+            assert cur.fetchone() is not None
 
 
 def test_chunk_text_prefers_sentence_boundaries_and_overlaps() -> None:
@@ -147,7 +128,7 @@ def test_chunk_text_prefers_sentence_boundaries_and_overlaps() -> None:
         assert chunk.endswith(".")
 
     # Consecutive chunks should share meaningful overlapping text
-    for prev, curr in zip(chunks, chunks[1:]):
+    for prev, curr in zip(chunks, chunks[1:], strict=False):
         tail_words = prev[-180:].split()
         overlap_probe = " ".join(tail_words[-6:])
         assert overlap_probe in curr
@@ -155,34 +136,26 @@ def test_chunk_text_prefers_sentence_boundaries_and_overlaps() -> None:
 
 def test_upload_validation_and_deduplication(client: TestClient) -> None:
     # 1. Reject non-PDF extension
-    r = client.post(
-        "/upload",
-        files={"file": ("notes.txt", io.BytesIO(b"hello world"), "text/plain")},
+    r = upload_file(client, files={"file": ("notes.txt", io.BytesIO(b"hello world"), "text/plain")},
     )
     assert r.status_code == 400
 
     # 2. Reject spoofed .pdf missing %PDF- magic header
-    r = client.post(
-        "/upload",
-        files={"file": ("fake.pdf", io.BytesIO(b"NOT A PDF FILE"), "application/pdf")},
+    r = upload_file(client, files={"file": ("fake.pdf", io.BytesIO(b"NOT A PDF FILE"), "application/pdf")},
     )
     assert r.status_code == 400
     assert "%PDF-" in r.json()["detail"]
 
     # 3. Reject file exceeding 25 MB
     oversized = b"%PDF-1.4\n" + (b"0" * config.MAX_FILE_SIZE_BYTES)
-    r = client.post(
-        "/upload",
-        files={"file": ("huge.pdf", io.BytesIO(oversized), "application/pdf")},
+    r = upload_file(client, files={"file": ("huge.pdf", io.BytesIO(oversized), "application/pdf")},
     )
     assert r.status_code == 413
     assert "25 MB" in r.json()["detail"]
 
     # 4. Reject scanned/blank PDF with 422
     blank_pdf = _build_blank_pdf_bytes()
-    r = client.post(
-        "/upload",
-        files={"file": ("scanned.pdf", io.BytesIO(blank_pdf), "application/pdf")},
+    r = upload_file(client, files={"file": ("scanned.pdf", io.BytesIO(blank_pdf), "application/pdf")},
     )
     assert r.status_code == 422
     assert r.json()["detail"] == EMPTY_PDF_MESSAGE
@@ -197,9 +170,7 @@ def test_upload_validation_and_deduplication(client: TestClient) -> None:
     page_2 = "Full-time staff are entitled to 16 days of annual leave every calendar year."
     pdf_bytes = _build_pdf_bytes([long_page_1, page_2])
 
-    r = client.post(
-        "/upload",
-        files={"file": ("HR_Policy.pdf", io.BytesIO(pdf_bytes), "application/pdf")},
+    r = upload_file(client, files={"file": ("HR_Policy.pdf", io.BytesIO(pdf_bytes), "application/pdf")},
     )
     assert r.status_code == 201
     payload = r.json()
@@ -210,9 +181,7 @@ def test_upload_validation_and_deduplication(client: TestClient) -> None:
     assert payload["chunks_created"] >= 3
 
     # 6. Duplicate upload returns 409 Conflict
-    dup = client.post(
-        "/upload",
-        files={"file": ("HR_Policy_copy.pdf", io.BytesIO(pdf_bytes), "application/pdf")},
+    dup = upload_file(client, files={"file": ("HR_Policy_copy.pdf", io.BytesIO(pdf_bytes), "application/pdf")},
     )
     assert dup.status_code == 409
     assert dup.json()["detail"] == "This document has already been uploaded."
@@ -233,7 +202,7 @@ def test_upload_validation_and_deduplication(client: TestClient) -> None:
     assert del_resp.status_code == 200
     assert del_resp.json() == {"deleted": True, "id": doc["id"]}
     assert client.get("/documents").json()["documents"] == []
-    with db.get_connection() as conn:
+    with get_connection() as conn:
         with conn.cursor() as cur:
             cur.execute("SELECT COUNT(*)::int AS cnt FROM chunks;")
             assert cur.fetchone()["cnt"] == 0
@@ -260,9 +229,7 @@ def test_keyword_search_or_stemming_stopwords_ranking_and_top_k(client: TestClie
         "IT hardware refreshes occur every thirty-six months for engineering workstations.",
     ]
     pdf_bytes = _build_pdf_bytes(pages)
-    upload = client.post(
-        "/upload",
-        files={"file": ("Employee_Handbook.pdf", io.BytesIO(pdf_bytes), "application/pdf")},
+    upload = upload_file(client, files={"file": ("Employee_Handbook.pdf", io.BytesIO(pdf_bytes), "application/pdf")},
     )
     assert upload.status_code == 201
     doc_id = upload.json()["document"]["id"]
@@ -315,9 +282,7 @@ def test_keyword_search_or_stemming_stopwords_ranking_and_top_k(client: TestClie
 
     # document_id filter works for future single-file search
     other_pdf = _build_pdf_bytes(["Annual leave bonus rules for contractors."])
-    other_upload = client.post(
-        "/upload",
-        files={"file": ("Contractors.pdf", io.BytesIO(other_pdf), "application/pdf")},
+    other_upload = upload_file(client, files={"file": ("Contractors.pdf", io.BytesIO(other_pdf), "application/pdf")},
     )
     assert other_upload.status_code == 201
     other_id = other_upload.json()["document"]["id"]
@@ -410,9 +375,7 @@ def test_search_api_returns_snippet_and_expandable_flag(client: TestClient) -> N
         "Hardware refreshes happen every three years for standard developer laptops."
     )
     pdf_bytes = _build_pdf_bytes([long_page])
-    upload = client.post(
-        "/upload",
-        files={"file": ("Policy_Long.pdf", io.BytesIO(pdf_bytes), "application/pdf")},
+    upload = upload_file(client, files={"file": ("Policy_Long.pdf", io.BytesIO(pdf_bytes), "application/pdf")},
     )
     assert upload.status_code == 201
 
@@ -432,9 +395,7 @@ def test_ollama_ai_mode_answer_fallback_and_no_match(
     pdf_bytes = _build_pdf_bytes(
         ["Full-time employees are entitled to 16 days of annual leave per calendar year."]
     )
-    upload = client.post(
-        "/upload",
-        files={"file": ("HR_Policy.pdf", io.BytesIO(pdf_bytes), "application/pdf")},
+    upload = upload_file(client, files={"file": ("HR_Policy.pdf", io.BytesIO(pdf_bytes), "application/pdf")},
     )
     assert upload.status_code == 201
 
@@ -471,7 +432,7 @@ def test_ollama_ai_mode_answer_fallback_and_no_match(
             },
         )
 
-    monkeypatch.setattr(httpx, "post", _fake_post)
+    monkeypatch.setattr(ollama_http, "post", _fake_post)
     resp = client.post(
         "/search",
         json={
@@ -505,9 +466,7 @@ def test_ollama_ai_mode_answer_fallback_and_no_match(
             "Reach out anytime: +251 911223344 | jane.doe@example.com",
         ]
     )
-    cv_upload = client.post(
-        "/upload",
-        files={"file": ("Jane_CV.pdf", io.BytesIO(cv_pdf), "application/pdf")},
+    cv_upload = upload_file(client, files={"file": ("Jane_CV.pdf", io.BytesIO(cv_pdf), "application/pdf")},
     )
     assert cv_upload.status_code == 201
     cv_doc_id = cv_upload.json()["document"]["id"]
@@ -522,7 +481,7 @@ def test_ollama_ai_mode_answer_fallback_and_no_match(
 
     # AI mode uses regex fallback + LLM composition with contact hints (no hardcoded bypass)
     monkeypatch.setattr(
-        httpx,
+        ollama_http,
         "post",
         lambda *_a, **_kw: _FakeResponse(
             200,
@@ -561,12 +520,12 @@ def test_ollama_ai_mode_answer_fallback_and_no_match(
     assert any("jane.doe@example.com" in r["content"] for r in email_resp.json()["results"])
 
     # 3. With 0 uploaded documents, AI mode skips calling Ollama completely
-    db.reset_database()
+    reset_database()
 
     def _should_not_call(*_args, **_kwargs):
         raise AssertionError("Ollama must not be called when database has 0 documents")
 
-    monkeypatch.setattr(httpx, "post", _should_not_call)
+    monkeypatch.setattr(ollama_http, "post", _should_not_call)
     empty_ai = client.post(
         "/search",
         json={"query": "what is the phone number", "use_ai": True},
@@ -579,9 +538,7 @@ def test_ollama_ai_mode_answer_fallback_and_no_match(
     assert empty_data["answer"] == ai_service.NO_MATCH_ANSWER
 
     # Re-upload a sample PDF for offline/404 fallback checks
-    re_up = client.post(
-        "/upload",
-        files={"file": ("HR_Policy.pdf", io.BytesIO(pdf_bytes), "application/pdf")},
+    re_up = upload_file(client, files={"file": ("HR_Policy.pdf", io.BytesIO(pdf_bytes), "application/pdf")},
     )
     assert re_up.status_code == 201
 
@@ -589,7 +546,7 @@ def test_ollama_ai_mode_answer_fallback_and_no_match(
     def _fake_connect_error(*_args, **_kwargs):
         raise httpx.ConnectError("connection refused")
 
-    monkeypatch.setattr(httpx, "post", _fake_connect_error)
+    monkeypatch.setattr(ollama_http, "post", _fake_connect_error)
     offline = client.post(
         "/search",
         json={"query": "annual leave", "use_ai": True},
@@ -603,7 +560,7 @@ def test_ollama_ai_mode_answer_fallback_and_no_match(
 
     # 5. Model missing (404) gives exact pull command
     monkeypatch.setattr(
-        httpx,
+        ollama_http,
         "post",
         lambda *_args, **_kwargs: _FakeResponse(404, {"error": "model not found"}),
     )
@@ -619,13 +576,10 @@ def test_ollama_ai_mode_answer_fallback_and_no_match(
     status_resp = client.get("/ai/status")
     assert status_resp.status_code == 200
     assert status_resp.json()["enabled"] is False
-    assert status_resp.json()["vector_search"] is False
 
-    # 7. ENABLE_VECTOR_SEARCH stays false by default in simple Ollama mode
+    # 7. AI status
     monkeypatch.setattr(config, "SEARCH_MODE", "ai")
-    monkeypatch.setattr(config, "ENABLE_VECTOR_SEARCH", False)
     assert config.is_ai_mode() is True
-    assert config.is_vector_search_enabled() is False
 
 
 def test_chat_stream_ndjson_events_and_speed_options(
@@ -634,9 +588,7 @@ def test_chat_stream_ndjson_events_and_speed_options(
     pdf_bytes = _build_pdf_bytes(
         ["Full-time employees receive 16 days of annual leave each calendar year."]
     )
-    upload = client.post(
-        "/upload",
-        files={"file": ("HR_Policy.pdf", io.BytesIO(pdf_bytes), "application/pdf")},
+    upload = upload_file(client, files={"file": ("HR_Policy.pdf", io.BytesIO(pdf_bytes), "application/pdf")},
     )
     assert upload.status_code == 201
 
@@ -660,7 +612,7 @@ def test_chat_stream_ndjson_events_and_speed_options(
             yield json.dumps({"done": True})
 
     monkeypatch.setattr(config, "ENABLE_RESPONSE_VALIDATION", False)
-    monkeypatch.setattr(httpx, "stream", _FakeStreamCtx)
+    monkeypatch.setattr(ollama_http, "stream", _FakeStreamCtx)
 
     # AI streaming emits meta -> token -> token -> done
     resp = client.post(
@@ -689,7 +641,7 @@ def test_chat_stream_ndjson_events_and_speed_options(
     def _must_not_stream(*_args, **_kwargs):
         raise AssertionError("Ollama must not be called in keyword mode")
 
-    monkeypatch.setattr(httpx, "stream", _must_not_stream)
+    monkeypatch.setattr(ollama_http, "stream", _must_not_stream)
     kw_resp = client.post(
         "/chat/stream",
         json={"query": "annual leave", "use_ai": False},
@@ -908,9 +860,7 @@ def test_knowledge_base_100_page_pdf_and_workers_docx_isolation(
     )
     construction_pdf = _build_pdf_bytes(construction_pages)
 
-    up_pdf = client.post(
-        "/upload",
-        files={
+    up_pdf = upload_file(client, files={
             "file": (
                 "Construction_Manual_100p.pdf",
                 io.BytesIO(construction_pdf),
@@ -944,9 +894,7 @@ def test_knowledge_base_100_page_pdf_and_workers_docx_isolation(
     """
     workers_docx = _build_docx_bytes(workers_body)
 
-    up_docx = client.post(
-        "/upload",
-        files={
+    up_docx = upload_file(client, files={
             "file": (
                 "Workers_Handbook.docx",
                 io.BytesIO(workers_docx),
@@ -960,9 +908,7 @@ def test_knowledge_base_100_page_pdf_and_workers_docx_isolation(
     assert docx_doc["page_count"] == 2
 
     # Duplicate .docx upload returns 409 Conflict
-    dup_docx = client.post(
-        "/upload",
-        files={
+    dup_docx = upload_file(client, files={
             "file": (
                 "Workers_Handbook_copy.docx",
                 io.BytesIO(workers_docx),
@@ -973,9 +919,7 @@ def test_knowledge_base_100_page_pdf_and_workers_docx_isolation(
     assert dup_docx.status_code == 409
 
     # Spoofed .docx missing ZIP magic header returns 400
-    bad_docx = client.post(
-        "/upload",
-        files={"file": ("fake.docx", io.BytesIO(b"not a zip"), "application/octet-stream")},
+    bad_docx = upload_file(client, files={"file": ("fake.docx", io.BytesIO(b"not a zip"), "application/octet-stream")},
     )
     assert bad_docx.status_code == 400
 
@@ -995,7 +939,7 @@ def test_knowledge_base_100_page_pdf_and_workers_docx_isolation(
         captured_prompts.append(json["messages"][-1]["content"])
         return _FakeResp()
 
-    monkeypatch.setattr(httpx, "post", _fake_post)
+    monkeypatch.setattr(ollama_http, "post", _fake_post)
 
     # 3. Construction question -> ONLY Construction_Manual_100p.pdf page 73 (zero Workers leak!)
     c_resp = client.post(
@@ -1035,7 +979,7 @@ def test_knowledge_base_100_page_pdf_and_workers_docx_isolation(
     assert s_results[0]["page_number"] == 2
 
 
-def test_option_a_hybrid_search_bytea_cache_rrf_and_isolation(
+def test_hybrid_search_rrf_and_isolation(
     client: TestClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # Upload two separate docs: Construction PDF + HR/Leave Word docx
@@ -1046,16 +990,12 @@ def test_option_a_hybrid_search_bytea_cache_rrf_and_isolation(
         "<w:p><w:r><w:t>Full-time staff receive 16 days of annual leave every calendar year.</w:t></w:r></w:p>"
     )
     assert (
-        client.post(
-            "/upload",
-            files={"file": ("Construction.pdf", io.BytesIO(c_pdf), "application/pdf")},
+        upload_file(client, files={"file": ("Construction.pdf", io.BytesIO(c_pdf), "application/pdf")},
         ).status_code
         == 201
     )
     assert (
-        client.post(
-            "/upload",
-            files={
+        upload_file(client, files={
                 "file": (
                     "HR_Benefits.docx",
                     io.BytesIO(hr_docx),
@@ -1066,10 +1006,9 @@ def test_option_a_hybrid_search_bytea_cache_rrf_and_isolation(
         == 201
     )
 
-    # Enable Option A hybrid mode without pgvector
+    # Enable hybrid mode
     monkeypatch.setattr(config, "SEARCH_MODE", "ai")
     monkeypatch.setattr(config, "ENABLE_HYBRID_SEARCH", True)
-    monkeypatch.setattr(config, "ENABLE_VECTOR_SEARCH", False)
     monkeypatch.setattr(config, "EMBEDDING_MODEL", "nomic-embed-text")
     monkeypatch.setattr(config, "EMBEDDING_DIM", 4)
     ai_service.clear_query_embedding_cache()
@@ -1097,11 +1036,12 @@ def test_option_a_hybrid_search_bytea_cache_rrf_and_isolation(
     assert st_before["embedded_chunks"] == 0
     assert st_before["missing_chunks"] == 2
 
-    # Backfill persists BYTEA float32 vectors in PostgreSQL without pgvector
+    # Backfill queues the work and the worker stores the vectors
     bf = client.post("/embeddings/backfill")
-    assert bf.status_code == 200
-    assert bf.json()["indexed_now"] == 2
-    assert bf.json()["missing_chunks"] == 0
+    assert bf.status_code == 202
+    assert bf.json()["queued"] == 2
+    drain_queue()
+    assert client.get("/embeddings/status").json()["missing_chunks"] == 0
 
     # Pure synonym query ("vacation time") has 0 literal FTS hits, yet semantic finds HR_Benefits.docx!
     class _FakeResp:
@@ -1113,7 +1053,7 @@ def test_option_a_hybrid_search_bytea_cache_rrf_and_isolation(
         def json(self) -> dict:
             return {"message": {"content": "Full-time staff get 16 days [HR_Benefits.docx, Page 1]."}}
 
-    monkeypatch.setattr(httpx, "post", lambda *_a, **_kw: _FakeResp())
+    monkeypatch.setattr(ollama_http, "post", lambda *_a, **_kw: _FakeResp())
     monkeypatch.setattr(config, "ENABLE_QUERY_EXPANSION", False)
 
     syn_resp = client.post(
@@ -1141,11 +1081,6 @@ def test_option_a_hybrid_search_bytea_cache_rrf_and_isolation(
     assert hyb_data["results"][0]["filename"] == "Construction.pdf"
     assert hyb_data["results"][0]["match_type"] == "hybrid"
 
-    # Confirm pgvector extension is still NOT required or installed
-    with db.get_connection() as conn:
-        with conn.cursor() as cur:
-            cur.execute("SELECT extname FROM pg_extension WHERE extname = 'vector';")
-            assert cur.fetchone() is None
 
 
 def test_amharic_and_mixed_english_amharic_pipeline(
@@ -1170,7 +1105,7 @@ def test_amharic_and_mixed_english_amharic_pipeline(
     assert all(ch.endswith("።") for ch in am_chunks[:-1])
 
     # 2. Verify search_vector_simple generated column & GIN index exist
-    with db.get_connection() as conn:
+    with get_connection() as conn:
         with conn.cursor() as cur:
             cur.execute(
                 """
@@ -1195,9 +1130,7 @@ def test_amharic_and_mixed_english_amharic_pipeline(
         "<w:p><w:r><w:t>የሰራተኞች የዓመት ፈቃዱ 16 ቀናት ነው። ቤቶች እና ቢሮዎች በጠዋት ይከፈታሉ።</w:t></w:r></w:p>"
     )
     assert (
-        client.post(
-            "/upload",
-            files={
+        upload_file(client, files={
                 "file": (
                     "Construction_AM.docx",
                     io.BytesIO(am_construction_docx),
@@ -1208,9 +1141,7 @@ def test_amharic_and_mixed_english_amharic_pipeline(
         == 201
     )
     assert (
-        client.post(
-            "/upload",
-            files={
+        upload_file(client, files={
                 "file": (
                     "Workers_AM.docx",
                     io.BytesIO(am_workers_docx),
@@ -1363,13 +1294,11 @@ def test_batch1_headers_headings_rewrite_rrf_and_conversations(
             "semantic_score": 0.36,
         },
     ]
-    fused = db.fuse_hybrid_results(kw_hits, sem_hits, limit=5)
+    fused = fuse_hybrid_results(kw_hits, sem_hits, limit=5)
     assert fused[0]["filename"] == "Construction_AM.docx"
 
     # 5. Persistent conversations CRUD + streaming persistence + skip_save_user regenerate
-    up = client.post(
-        "/upload",
-        files={"file": ("Policy.pdf", io.BytesIO(_build_pdf_bytes(["Annual leave is 16 days per year."])), "application/pdf")},
+    up = upload_file(client, files={"file": ("Policy.pdf", io.BytesIO(_build_pdf_bytes(["Annual leave is 16 days per year."])), "application/pdf")},
     )
     assert up.status_code == 201
 
@@ -1392,7 +1321,7 @@ def test_batch1_headers_headings_rewrite_rrf_and_conversations(
             yield json.dumps({"done": True})
 
     monkeypatch.setattr(config, "ENABLE_RESPONSE_VALIDATION", False)
-    monkeypatch.setattr(httpx, "stream", _FakeStreamCtx)
+    monkeypatch.setattr(ollama_http, "stream", _FakeStreamCtx)
 
     s1 = client.post(
         "/chat/stream",
@@ -1433,16 +1362,14 @@ def test_batch1_headers_headings_rewrite_rrf_and_conversations(
 def test_phase1_scope_lock_no_fallback_clauses_spacing_warnings_and_guards(
     client: TestClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from pdf_utils import (
+    from tarvis.ingestion.pdf import (
         _analyze_text_quality,
         _should_prefer_pdfplumber,
         extract_and_chunk_pdf_report,
     )
 
     # 1. Scope lock: failed auto-scoped query must NOT leak hits from another document
-    up_mach = client.post(
-        "/upload",
-        files={
+    up_mach = upload_file(client, files={
             "file": (
                 "Machinery_Rental.pdf",
                 io.BytesIO(_build_pdf_bytes(["Article 1 Rental Purpose. Machinery lease terms."])),
@@ -1453,9 +1380,7 @@ def test_phase1_scope_lock_no_fallback_clauses_spacing_warnings_and_guards(
     assert up_mach.status_code == 201
     mach_id = up_mach.json()["document"]["id"]
 
-    up_cost = client.post(
-        "/upload",
-        files={
+    up_cost = upload_file(client, files={
             "file": (
                 "Cost_Sheet.pdf",
                 io.BytesIO(_build_pdf_bytes(["Annual insurance premium is 45,000 ETB."])),
@@ -1489,9 +1414,7 @@ def test_phase1_scope_lock_no_fallback_clauses_spacing_warnings_and_guards(
     assert "በተመረጠው ሰነድ ውስጥ" in adata["answer"]
 
     # 3. Ambiguous filename scope returns clarification instead of mixing versions
-    up_mach2 = client.post(
-        "/upload",
-        files={
+    up_mach2 = upload_file(client, files={
             "file": (
                 "Machinery_V2.pdf",
                 io.BytesIO(_build_pdf_bytes(["Notice period is 14 days."])),
@@ -1527,16 +1450,13 @@ def test_phase1_scope_lock_no_fallback_clauses_spacing_warnings_and_guards(
     assert report["skipped_pages"] == [2]
     assert any("no selectable text" in w.lower() for w in report["warnings"])
 
-    up_mixed = client.post(
-        "/upload",
-        files={"file": ("Mixed_Scan.pdf", io.BytesIO(mixed_pdf), "application/pdf")},
+    up_mixed = upload_file(client, files={"file": ("Mixed_Scan.pdf", io.BytesIO(mixed_pdf), "application/pdf")},
     )
     assert up_mixed.status_code == 201
-    assert up_mixed.json()["extraction_report"]["skipped_pages"] == [2]
-    assert up_mixed.json()["warnings"]
+    assert any("no selectable text" in w.lower() for w in up_mixed.json()["warnings"])
 
     # 5. Structured Amharic clause chunking with cross-page article heading carry-over
-    from pdf_utils import _chunk_structured_page, _is_structured_document
+    from tarvis.ingestion.pdf import _chunk_structured_page, _is_structured_document
 
     pages_am = [
         "አንቀፅ 1\nየውሉ ዓላማ\nይህ ውል ማሽነሪ ለመከራየት ነው።\nአንቀፅ 3\nየአከራይ ግዴታዎች\n3.4 የ7 ቀን ቅድሚያ ማስጠንቀቂያ በፅሑፍ ይሰጣል፡፡",
@@ -1566,7 +1486,6 @@ def test_phase1_scope_lock_no_fallback_clauses_spacing_warnings_and_guards(
     # 7. Embedding truncate=False + dimension check + hybrid degradation warning
     monkeypatch.setattr(config, "SEARCH_MODE", "ai")
     monkeypatch.setattr(config, "ENABLE_HYBRID_SEARCH", True)
-    monkeypatch.setattr(config, "ENABLE_VECTOR_SEARCH", False)
     monkeypatch.setattr(config, "EMBEDDING_DIM", 4)
     monkeypatch.setattr(config, "EMBEDDING_MODEL", "fake-embed")
     ai_service.clear_query_embedding_cache()
@@ -1598,18 +1517,18 @@ def test_phase1_scope_lock_no_fallback_clauses_spacing_warnings_and_guards(
         captured_embed["json"] = json
         return _FakeEmbedResp(200, {"embeddings": [[1.0, 0.0, 0.0, 0.0]]})
 
-    monkeypatch.setattr(httpx, "post", _fake_embed_post)
+    monkeypatch.setattr(ollama_http, "post", _fake_embed_post)
     vecs = ai_service.generate_embeddings(["hello world"])
     assert captured_embed["json"]["truncate"] is False
     assert len(vecs) == 1 and len(vecs[0]) == 4
 
     with pytest.raises(ValueError, match="dimension mismatch"):
-        db.save_chunk_embeddings([(1, [1.0, 0.0])], model_name="fake-embed")
+        save_chunk_embeddings([(1, [1.0, 0.0])], model_name="fake-embed")
 
     def _fake_bad_dim_post(url: str, json: dict, timeout: float):
         return _FakeEmbedResp(200, {"embeddings": [[1.0, 0.0]]})
 
-    monkeypatch.setattr(httpx, "post", _fake_bad_dim_post)
+    monkeypatch.setattr(ollama_http, "post", _fake_bad_dim_post)
     with pytest.raises(ai_service.OllamaError, match="dimension mismatch"):
         ai_service.generate_embeddings(["hello"])
 
@@ -1617,18 +1536,14 @@ def test_phase1_scope_lock_no_fallback_clauses_spacing_warnings_and_guards(
     monkeypatch.setattr(config, "DATABASE_URL", "postgresql://postgres@127.0.0.1:5433/pdf_search")
     monkeypatch.delenv("ALLOW_DB_RESET", raising=False)
     with pytest.raises(RuntimeError, match="Refusing to reset non-test database"):
-        db.reset_database()
+        reset_database()
 
 
 def test_phase2_and_phase3_citations_privacy_auth_jobs_docx_and_summary(
-    client: TestClient, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import ocr_utils
-    from doc_utils import extract_and_chunk_docx_report
-
-    # Isolate durable originals inside pytest tmp_path
-    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
-    monkeypatch.setattr(config, "ORIGINALS_DIR", tmp_path / "originals")
+    from tarvis.ingestion import ocr as ocr_utils
+    from tarvis.ingestion.documents import extract_and_chunk_docx_report
 
     # 1. Phase 2: Short immutable [S#] citation validation strips fake IDs
     passages = [
@@ -1668,7 +1583,7 @@ def test_phase2_and_phase3_citations_privacy_auth_jobs_docx_and_summary(
             }
 
     monkeypatch.setattr(config, "ENABLE_RESPONSE_VALIDATION", False)
-    monkeypatch.setattr(httpx, "post", lambda *_a, **_kw: _FakeTruncResp())
+    monkeypatch.setattr(ollama_http, "post", lambda *_a, **_kw: _FakeTruncResp())
     ans, usage = ai_service.generate_answer_with_meta("q", passages)
     assert ans == "Partial answer"
     assert usage["done_reason"] == "length"
@@ -1681,7 +1596,7 @@ def test_phase2_and_phase3_citations_privacy_auth_jobs_docx_and_summary(
         def iter_lines(self):
             yield json.dumps({"message": {"content": "Cut off..."}, "done": False})
 
-    monkeypatch.setattr(httpx, "stream", lambda *_a, **_kw: _FakeInterruptedStream())
+    monkeypatch.setattr(ollama_http, "stream", lambda *_a, **_kw: _FakeInterruptedStream())
     events = list(ai_service.stream_answer_events("q", passages))
     assert events[-1]["type"] == "usage"
     assert events[-1]["incomplete"] is True
@@ -1690,9 +1605,7 @@ def test_phase2_and_phase3_citations_privacy_auth_jobs_docx_and_summary(
 
     # 4. Phase 3: Privacy — messages.sources never stores full text; deleted doc returns empty text
     secret_bytes = _build_pdf_bytes(["TOP SECRET PROJECT OMEGA budget is 999 million."])
-    up = client.post(
-        "/upload",
-        files={"file": ("Secret_Omega.pdf", io.BytesIO(secret_bytes), "application/pdf")},
+    up = upload_file(client, files={"file": ("Secret_Omega.pdf", io.BytesIO(secret_bytes), "application/pdf")},
     )
     assert up.status_code == 201
     secret_doc_id = up.json()["document"]["id"]
@@ -1704,7 +1617,8 @@ def test_phase2_and_phase3_citations_privacy_auth_jobs_docx_and_summary(
 
     # Rollback-safe reprocess works without hitting 409 duplicate error
     rp = client.post(f"/documents/{secret_doc_id}/reprocess")
-    assert rp.status_code == 200
+    assert rp.status_code == 202
+    drain_queue()
     assert rp.json()["document"]["id"] == secret_doc_id
 
     # Staged whole-document summary covers indexed pages
@@ -1721,7 +1635,7 @@ def test_phase2_and_phase3_citations_privacy_auth_jobs_docx_and_summary(
     assert sr.status_code == 200
 
     # Raw DB messages.sources must NOT store full document content
-    with db.get_connection() as conn:
+    with get_connection() as conn:
         with conn.cursor() as cur:
             cur.execute(
                 "SELECT sources FROM messages WHERE conversation_id = %s AND role = 'assistant';",
@@ -1771,7 +1685,6 @@ def test_phase2_and_phase3_citations_privacy_auth_jobs_docx_and_summary(
     # 7. Phase 3: Async background indexing job queue
     monkeypatch.setattr(config, "SEARCH_MODE", "ai")
     monkeypatch.setattr(config, "ENABLE_HYBRID_SEARCH", True)
-    monkeypatch.setattr(config, "ENABLE_VECTOR_SEARCH", False)
     monkeypatch.setattr(config, "EMBEDDING_MODEL", "job-embed")
     monkeypatch.setattr(config, "EMBEDDING_DIM", 4)
     monkeypatch.setattr(
@@ -1779,37 +1692,29 @@ def test_phase2_and_phase3_citations_privacy_auth_jobs_docx_and_summary(
         "generate_embeddings",
         lambda texts, **_kw: [[1.0, 0.0, 0.0, 0.0] for _ in texts],
     )
-    up_job = client.post(
-        "/upload?async_index=true",
-        files={"file": ("Job_Doc.pdf", io.BytesIO(_build_pdf_bytes(["Background indexed text."])), "application/pdf")},
+    up_job = upload_file(client, files={"file": ("Job_Doc.pdf", io.BytesIO(_build_pdf_bytes(["Background indexed text."])), "application/pdf")},
     )
     assert up_job.status_code == 201
-    job_id = up_job.json()["job"]["id"]
-    import time
-    for _ in range(30):
-        j_resp = client.get(f"/jobs/{job_id}").json()["job"]
-        if j_resp["status"] in ("completed", "failed", "partial"):
-            break
-        time.sleep(0.05)
-    assert j_resp["status"] == "completed"
-    assert j_resp["embedded_chunks"] == 1
+    kinds = {j["kind"]: j for j in client.get("/jobs").json()["jobs"] if j["filename"] == "Job_Doc.pdf"}
+    assert kinds["ingest"]["status"] == kinds["embed"]["status"] == "completed"
+    assert kinds["embed"]["embedded_chunks"] == 1
+    assert up_job.json()["document"]["index_status"] == "ready"
 
     # 8. Phase 3: Multi-user auth & workspace isolation
     monkeypatch.setattr(config, "AUTH_ENABLED", True)
     assert client.get("/documents").status_code == 401
 
-    r_admin = client.post(
-        "/auth/register",
-        json={"username": "alice", "password": "password123", "workspace": "alpha"},
-    )
-    assert r_admin.status_code == 201
+    # Nobody can register themselves, not even as the first user.
+    anonymous = client.post("/users", json={"username": "eve", "password": "password123"})
+    assert anonymous.status_code == 401
+    users.create_user("alice", "password123", role="admin", workspace="alpha")
     alice_tok = client.post(
         "/auth/login", json={"username": "alice", "password": "password123"}
     ).json()["token"]
     alice_hdr = {"Authorization": f"Bearer {alice_tok}"}
 
     r_bob = client.post(
-        "/auth/register",
+        "/users",
         json={"username": "bob", "password": "password123", "workspace": "beta", "role": "member"},
         headers=alice_hdr,
     )
@@ -1819,9 +1724,7 @@ def test_phase2_and_phase3_citations_privacy_auth_jobs_docx_and_summary(
     ).json()["token"]
     bob_hdr = {"Authorization": f"Bearer {bob_tok}"}
 
-    up_a = client.post(
-        "/upload",
-        headers=alice_hdr,
+    up_a = upload_file(client, headers=alice_hdr,
         files={"file": ("Alpha_Only.pdf", io.BytesIO(_build_pdf_bytes(["Confidential alpha formula 777."])), "application/pdf")},
     )
     assert up_a.status_code == 201
@@ -1846,10 +1749,10 @@ def test_rag_pipeline_generalization_nlp_reranker_metadata_and_compat(
     client: TestClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Verify NO hardcoded bypasses, reusable Amharic NLP, metadata, reranking & compatibility."""
-    import amharic_nlp
-    import amharic_qa
-    import query_engine
-    import reranker
+    from tarvis.nlp import amharic_nlp
+    from tarvis.nlp import amharic_qa
+    from tarvis.nlp import query_engine
+    from tarvis.retrieval import reranker
 
     # 1. Confirm document-specific bypass functions were removed from amharic_qa.
     assert not hasattr(amharic_qa, "direct_answer")
@@ -1899,10 +1802,10 @@ def test_rag_pipeline_generalization_nlp_reranker_metadata_and_compat(
         "<w:p><w:r><w:t>4.1 ማሽን በስራ ላይ ቢበላሽ የማሰራት ኃላፊነት የተከራይ ነው።</w:t></w:r></w:p>"
         "<w:p><w:r><w:t>4.2 ተከራዩ ክፍያ ካልፈጸመ አከራይ ውሉን የማፍረስ መብት አለው።</w:t></w:r></w:p>"
     )
-    up = client.post("/upload", files={"file": ("Synthetic_Contract.docx", _build_docx_bytes(xml))})
+    up = upload_file(client, files={"file": ("Synthetic_Contract.docx", _build_docx_bytes(xml))})
     assert up.status_code == 201
     did = up.json()["document"]["id"]
-    stored = db.get_all_chunks_for_document(did)
+    stored = passages.get_all_chunks_for_document(did)
     assert len(stored) >= 1
     assert stored[0]["original_text"] is not None
     assert stored[0]["normalized_text"] is not None
@@ -1920,7 +1823,7 @@ def test_rag_pipeline_generalization_nlp_reranker_metadata_and_compat(
             "message": {"content": '{"answer":"የጥገና ኃላፊነቱ የተከራይ ነው።","sources":["S1"],"status":"answered"}'},
         })
 
-    monkeypatch.setattr(httpx, "post", _fake_qwen)
+    monkeypatch.setattr(ollama_http, "post", _fake_qwen)
     res = client.post(
         "/search",
         json={"query": "የተከራየው መሣሪያ ቢበላሽ የጥገና ኃላፊነቱ የማን ነው?", "document_id": did, "use_ai": True},
@@ -1948,10 +1851,12 @@ def test_rag_pipeline_generalization_nlp_reranker_metadata_and_compat(
     # 6. Embedding model compatibility mismatch detection prevents silent cross-model mixing.
     monkeypatch.setattr(config, "EMBEDDING_DIM", 4)
     first_chunk_id = stored[0]["chunk_id"]
-    db.save_chunk_embeddings([(first_chunk_id, [1.0, 0.0, 0.0, 0.0])], model_name="old-embed")
-    compat = db.get_embedding_compatibility("bge-m3", expected_dim=1024)
+    save_chunk_embeddings([(first_chunk_id, [1.0, 0.0, 0.0, 0.0])], model_name="old-embed")
+    monkeypatch.setattr(config, "EMBEDDING_MODEL", "bge-m3")
+    monkeypatch.setattr(config, "EMBEDDING_DIM", 1024)
+    compat = get_vector_coverage()
     assert compat["has_mismatch"] is True
-    assert compat["active_embedded_chunks"] == 0
+    assert compat["embedded_chunks"] == 0
     assert compat["incompatible_models"][0]["model_name"] == "old-embed"
 
 
@@ -1966,7 +1871,7 @@ def test_amharic_reject_before_display_and_save(client, monkeypatch, bad_reply, 
     monkeypatch.setattr(config, "OLLAMA_MODEL", "qwen3:4b")
     monkeypatch.setattr(config, "AMHARIC_ANSWER_MODE", "auto")
     doc = _build_docx_bytes("<w:p><w:r><w:t>የውሃ ዋጋ 25 ብር ነው።</w:t></w:r></w:p>")
-    r = client.post("/upload", files={"file": ("prices.docx", doc)})
+    r = upload_file(client, files={"file": ("prices.docx", doc)})
     did = r.json()["document"]["id"]
     conv = client.post("/conversations", json={"document_id": did}).json()["conversation"]["id"]
     valid = '{"answer":"ዋጋው 25 ብር ነው።","sources":["S1"],"status":"answered"}'
@@ -1983,7 +1888,7 @@ def test_amharic_reject_before_display_and_save(client, monkeypatch, bad_reply, 
             "message": {"thinking": "hidden", "content": valid if retry else bad_reply},
         })
 
-    monkeypatch.setattr(httpx, "post", fake)
+    monkeypatch.setattr(ollama_http, "post", fake)
     payload = {"query": "የውሃ ዋጋ ስንት ብር ነው?", "document_id": did,
                "conversation_id": conv, "use_ai": True}
     events = [json.loads(line) for line in client.post("/chat/stream", json=payload).text.splitlines()]
@@ -1998,7 +1903,7 @@ def test_amharic_reject_before_display_and_save(client, monkeypatch, bad_reply, 
 
 
 def test_amharic_abstention_budget_role_reversal_and_history(monkeypatch):
-    import amharic_qa
+    from tarvis.nlp import amharic_qa
 
     monkeypatch.setattr(config, "OLLAMA_MODEL", "qwen3:4b")
     monkeypatch.setattr(config, "AMHARIC_ANSWER_MODE", "amharic")
@@ -2017,7 +1922,7 @@ def test_amharic_abstention_budget_role_reversal_and_history(monkeypatch):
             "message": {"content": '{"answer":"","sources":[],"status":"insufficient_evidence"}'},
         })
 
-    monkeypatch.setattr(httpx, "post", fake)
+    monkeypatch.setattr(ollama_http, "post", fake)
     history = [{"role": "assistant", "content": "The user asked about ኪራይ."}]
     data = ai_service.answer_with_ollama(question, passages, history=history)
     assert calls == [1] and data["usage"]["no_evidence"]

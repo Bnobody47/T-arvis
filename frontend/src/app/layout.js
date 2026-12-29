@@ -1,9 +1,8 @@
 import "./globals.css";
 
 export const metadata = {
-  title: "PDF Keyword Search",
-  description:
-    "Fast, deterministic keyword-only PDF search powered by PostgreSQL Full-Text Search.",
+  title: "T-arvis",
+  description: "Ask questions about your documents in English and Amharic.",
 };
 
 export default function RootLayout({ children }) {

@@ -1,0 +1,166 @@
+name: tarvis
+
+x-logging: &logging
+  driver: json-file
+  options: { max-size: 10m, max-file: "5" }
+
+x-backend: &backend
+  image: tarvis-backend
+  restart: unless-stopped
+  logging: *logging
+  volumes: ["files:/data"]
+  extra_hosts: ["host.docker.internal:host-gateway"]
+  security_opt: ["no-new-privileges:true"]
+  cap_drop: [ALL]
+  environment: &backend-env
+    DATABASE_URL: postgresql://tarvis:${POSTGRES_PASSWORD:?Run start.ps1 or start.sh first}@db:5432/tarvis
+    AUTH_ENABLED: ${AUTH_ENABLED:-true}
+    COOKIE_SECURE: ${COOKIE_SECURE:-false}
+    CORS_ORIGINS: ""
+    LOG_FORMAT: json
+    SEARCH_MODE: ${SEARCH_MODE:-ai}
+    ENABLE_LLM_ANSWERS: ${ENABLE_LLM_ANSWERS:-true}
+    OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
+    OLLAMA_MODEL: ${OLLAMA_MODEL:-qwen3:4b}
+    EMBEDDING_MODEL: ${EMBEDDING_MODEL:-bge-m3}
+    EMBEDDING_DIM: ${EMBEDDING_DIM:-1024}
+    AMHARIC_ANSWER_MODE: ${AMHARIC_ANSWER_MODE:-auto}
+    LLM_MAX_CONCURRENT: ${LLM_MAX_CONCURRENT:-2}
+    LLM_MAX_WAITING: ${LLM_MAX_WAITING:-12}
+    ENABLE_OCR: ${ENABLE_OCR:-true}
+
+services:
+  db:
+    image: pgvector/pgvector:pg17
+    restart: unless-stopped
+    logging: *logging
+    shm_size: 256m
+    command: ["postgres", "-c", "shared_buffers=256MB", "-c", "max_connections=100", "-c", "log_min_duration_statement=1000"]
+    environment:
+      POSTGRES_USER: tarvis
+      POSTGRES_DB: tarvis
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    volumes: ["db:/var/lib/postgresql/data"]
+    healthcheck:
+      # -h skips the temporary server that runs during first-time setup.
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "tarvis", "-d", "tarvis"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  # Runs once per start: updates the schema and creates the first admin.
+  migrate:
+    <<: *backend
+    build: { context: backend, args: { WITH_LIBREOFFICE: "${WITH_LIBREOFFICE:-0}" } }
+    restart: "no"
+    command: ["python", "-m", "tarvis.cli", "migrate"]
+    environment:
+      <<: *backend-env
+      ADMIN_USERNAME: ${ADMIN_USERNAME:-}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
+    depends_on:
+      db: { condition: service_healthy }
+
+  api:
+    <<: *backend
+    # Only the proxy can reach this port, so its forwarded client address can be trusted.
+    command: ["uvicorn", "tarvis.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "${API_WORKERS:-2}", "--no-access-log", "--proxy-headers", "--forwarded-allow-ips", "*", "--timeout-graceful-shutdown", "30"]
+    stop_grace_period: 40s
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8000/health/ready', timeout=4)"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 20s
+
+  worker:
+    <<: *backend
+    command: ["python", "-m", "tarvis.worker"]
+    environment:
+      <<: *backend-env
+      DB_POOL_MAX_SIZE: "3"
+    deploy: { replicas: "${WORKER_REPLICAS:-1}" }
+    stop_grace_period: 60s
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os,time,sys; sys.exit(time.time()-os.path.getmtime('/tmp/tarvis-worker-alive') > 120)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+  web:
+    image: tarvis-web
+    build: frontend
+    restart: unless-stopped
+    logging: *logging
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    healthcheck:
+      test: ["CMD", "wget", "-qO", "/dev/null", "http://127.0.0.1:3000/"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+
+  proxy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    logging: *logging
+    environment:
+      SITE_ADDRESS: ${SITE_ADDRESS:-:80}
+    ports: ["${BIND_ADDRESS:-127.0.0.1}:${HTTP_PORT:-8088}:80"]
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy:/data
+    depends_on:
+      api: { condition: service_healthy }
+      web: { condition: service_healthy }
+
+  backup:
+    image: pgvector/pgvector:pg17
+    restart: unless-stopped
+    logging: *logging
+    entrypoint: ["sh", "/scripts/backup.sh"]
+    command: ["loop"]
+    environment: &backup-env
+      PGHOST: db
+      PGUSER: tarvis
+      PGDATABASE: tarvis
+      PGPASSWORD: ${POSTGRES_PASSWORD}
+      BACKUP_KEEP_DAYS: ${BACKUP_KEEP_DAYS:-14}
+    volumes:
+      - ./deploy:/scripts:ro
+      - files:/data:ro
+      - ${BACKUP_DIR:-./backups}:/backups
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+
+  # docker compose --profile tools run --rm restore BACKUP_NAME
+  restore:
+    image: pgvector/pgvector:pg17
+    profiles: [tools]
+    entrypoint: ["sh", "/scripts/restore.sh"]
+    environment: *backup-env
+    volumes:
+      - ./deploy:/scripts:ro
+      - files:/data
+      - ${BACKUP_DIR:-./backups}:/backups:ro
+    depends_on:
+      db: { condition: service_healthy }
+
+  # Optional: Ollama in Docker instead of on this computer. See docs/OPERATIONS.md.
+  ollama:
+    image: ollama/ollama
+    profiles: [ollama]
+    restart: unless-stopped
+    logging: *logging
+    volumes: ["ollama:/root/.ollama"]
+
+volumes:
+  db:
+  files:
+  caddy:
+  ollama:

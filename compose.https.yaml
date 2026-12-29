@@ -1,0 +1,10 @@
+# Public server with a domain name:
+#   docker compose -f compose.yaml -f compose.https.yaml up -d --build
+services:
+  proxy:
+    environment:
+      SITE_ADDRESS: ${SITE_ADDRESS:?Set SITE_ADDRESS to your domain name in .env}
+    ports: !override ["80:80", "443:443", "443:443/udp"]
+  api:
+    environment:
+      COOKIE_SECURE: "true"

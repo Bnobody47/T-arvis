@@ -1,0 +1,16 @@
+# Only a database, for running the API, worker, interface and tests directly on this computer:
+#   docker compose -f compose.dev.yaml up -d
+name: tarvis-dev
+services:
+  db:
+    image: pgvector/pgvector:pg17
+    environment:
+      POSTGRES_USER: tarvis
+      POSTGRES_PASSWORD: tarvis
+      POSTGRES_DB: tarvis
+    ports: ["127.0.0.1:5439:5432"]
+    volumes:
+      - db:/var/lib/postgresql/data
+      - ./deploy/create-test-db.sql:/docker-entrypoint-initdb.d/create-test-db.sql:ro
+volumes:
+  db:

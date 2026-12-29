@@ -1,10 +1,57 @@
-# T-arvis — Bilingual Local Document Knowledge Assistant
+# T-arvis
 
-A 100% local, privacy-preserving **PDF & Word knowledge assistant** built with **Next.js**, **Python + FastAPI**, **PyMuPDF + pdfplumber**, **PostgreSQL Full-Text Search (FTS)**, extension-free **NumPy + BYTEA semantic vectors (`bge-m3`)**, and local **Ollama (`qwen3:4b`)**. Zero paid or external AI APIs are required.
+Ask questions about your own PDF and Word files in English or Amharic. Everything runs on your own
+computers: documents, search and the AI model (Ollama). No outside AI service is used.
 
----
+## Start
 
-## RAG Architecture
+You need [Docker](https://docs.docker.com/get-docker/) and [Ollama](https://ollama.com) with two models:
+
+```bash
+ollama pull qwen3:4b
+ollama pull bge-m3
+```
+
+Then:
+
+```powershell
+.\start.ps1      # Windows
+```
+```bash
+./start.sh       # Linux, macOS
+```
+
+Open http://localhost:8088. The first run creates `.env`, which holds your sign-in name and password
+(`ADMIN_USERNAME`, `ADMIN_PASSWORD`). Add other people under **People**.
+
+People in the same *workspace* share documents. Chats are private to each person. Only the person who
+added a document, or an admin, can delete it.
+
+## How it fits together
+
+```text
+Browser -> Caddy -> /api -> API (FastAPI, several processes) -> PostgreSQL + pgvector
+                 -> /    -> interface (Next.js)              \-> Ollama
+                            Worker (one or more copies)      -> reads and indexes uploaded files
+                            Backup (daily)                   -> database and original files
+```
+
+| Folder | Content |
+|---|---|
+| `backend/tarvis/api` | HTTP routes, login, permissions |
+| `backend/tarvis/db` | All SQL, one module per group of tables |
+| `backend/tarvis/ingestion` | Reading PDF and Word files, OCR, file storage, job steps |
+| `backend/tarvis/retrieval` | Finding and ranking passages |
+| `backend/tarvis/ai`, `nlp` | Prompts, answer checks, language rules |
+| `backend/tarvis/worker.py`, `cli.py` | Background worker, maintenance commands |
+| `backend/migrations` | Database schema history |
+| `frontend/src` | `components`, `hooks` (state) and `lib/api.js` (all server calls) |
+| `deploy`, `compose*.yaml` | Proxy, backup and restore, container setup |
+
+Running, scaling, backups, HTTPS and upgrades: [docs/OPERATIONS.md](docs/OPERATIONS.md).
+Design decisions: [docs/FOUNDATION_PLAN.md](docs/FOUNDATION_PLAN.md).
+
+## How an answer is made
 
 ```text
 User Question
@@ -27,146 +74,34 @@ User Question
 - **Embedding compatibility:** Stored vectors carry `(model_name, dim)` and are never mixed across models.
 - **Conversation privacy:** `messages.sources` stores metadata references only (never full document text); deleted documents return `deleted: true`.
 
----
+## Develop
 
-## Requirements
-
-- **Python 3.10+** (verified on 3.12)
-- **Node.js 18+** (verified on Node 22)
-- **PostgreSQL 13+** (`pgvector` is **not** required)
-- **Ollama** (optional for `SEARCH_MODE=keyword`; required for `SEARCH_MODE=ai`):
-  ```bash
-  ollama pull qwen3:4b
-  ollama pull bge-m3
-  ```
-- **Optional legacy `.doc` support:** Microsoft Word + `pywin32` (Windows) or LibreOffice (`soffice` on `PATH`). `.pdf` and `.docx` work out of the box.
-- **Optional local OCR:** Tesseract + `eng`/`amh` traineddata (`ENABLE_OCR=true`).
-
----
-
-## Installation
-
-### Backend
-```bash
-cd backend
-python -m venv .venv
-.\.venv\Scripts\Activate.ps1   # Windows PowerShell
-pip install -r requirements.txt
-pip install -r requirements-dev.txt  # optional, for pytest
-```
-
-### Frontend
-```bash
-cd frontend
-npm install
-```
-
----
-
-## Configuration (`backend/.env`)
-
-Copy [`backend/.env.example`](backend/.env.example) to `backend/.env` (never commit `.env`):
-
-```env
-SEARCH_MODE=ai
-DATABASE_URL=postgresql://postgres:your_password@127.0.0.1:5433/pdf_search
-CORS_ORIGINS=http://localhost:3000,http://127.0.0.1:3000
-
-OLLAMA_BASE_URL=http://127.0.0.1:11434
-OLLAMA_MODEL=qwen3:4b
-OLLAMA_THINK=false
-OLLAMA_TEMPERATURE=0.1
-OLLAMA_TOP_P=0.85
-OLLAMA_REPEAT_PENALTY=1.08
-OLLAMA_NUM_CTX=8192
-OLLAMA_NUM_PREDICT=768
-OLLAMA_TIMEOUT_SECONDS=120
-
-ENABLE_HYBRID_SEARCH=true
-ENABLE_LLM_ANSWERS=true
-ENABLE_QUERY_EXPANSION=true
-ENABLE_RERANKING=true
-ENABLE_RESPONSE_VALIDATION=true
-ENABLE_RAG_DEBUG=false
-
-AMHARIC_ANSWER_MODE=auto
-RETRIEVAL_TOP_K=20
-RERANK_TOP_K=10
-AI_MAX_CONTEXT_PASSAGES=6
-
-EMBEDDING_MODEL=bge-m3
-EMBEDDING_DIM=1024
-HYBRID_MIN_SEMANTIC_SCORE=0.36
-ENABLE_VECTOR_SEARCH=false
-```
-
-Set `SEARCH_MODE=keyword` to run pure PostgreSQL FTS with zero Ollama/AI calls.
-
-Frontend (`frontend/.env.local`):
-```env
-NEXT_PUBLIC_API_URL=http://localhost:8000
-```
-
----
-
-## Safe Database Migration & Reprocessing
-
-On FastAPI startup, `db.init_db()` runs **additive, non-destructive** migrations (`ADD COLUMN IF NOT EXISTS` and `CREATE INDEX IF NOT EXISTS`). Existing users, documents, conversations, and embeddings are preserved.
-
-To refresh chunk metadata (`section_title`, `article_number`, `clause_number`, `language`, `content_type`, `original_text`, `normalized_text`, `previous_chunk_id`, `next_chunk_id`) for an already-uploaded document without losing it:
+Needs Python 3.13 and Node.js 24.
 
 ```bash
-# Re-extract & re-embed one document atomically (rollback-safe)
-curl -X POST "http://localhost:8000/documents/<DOCUMENT_ID>/reprocess"
-
-# Backfill missing embeddings for the active EMBEDDING_MODEL
+docker compose -f compose.dev.yaml up -d            # database on port 5439
 cd backend
-python backfill_embeddings.py
+pip install -r requirements-dev.txt
+python -m tarvis.cli migrate
+uvicorn tarvis.main:app --reload                    # API on 8000, docs at /api/docs
+python -m tarvis.worker                             # second terminal
+cd ../frontend && npm ci && npm run dev             # third terminal, http://localhost:3000
 ```
 
----
+Run this way, login is off (`AUTH_ENABLED=false`) and search is exact words only. Settings go in
+`backend/.env`; see [backend/.env.example](backend/.env.example).
 
-## Running on Windows
-
-Quick start (PostgreSQL + Ollama + FastAPI + Next.js in one terminal):
-```powershell
-.\start.ps1
+```bash
+pytest                                              # needs the development database
+ruff check .
+cd frontend && npm run lint && npm run build
+python tests/stack/smoke.py                         # against a stack started with start.ps1 / start.sh
+python tests/stack/load.py                          # speed with many people; only on a test stack
 ```
 
-Or run manually:
-```powershell
-# Terminal 1 — Backend
-cd backend
-python -m uvicorn main:app --reload --port 8000
+Answer quality is measured separately, with real models:
 
-# Terminal 2 — Frontend
-cd frontend
-npm run dev
-```
-
-Frontend build check:
-```powershell
-cd frontend
-npm run build
-```
-
----
-
-## Testing & Evaluation
-
-### Automated Tests (use a separate disposable test DB)
-```powershell
-$env:DATABASE_URL="postgresql://postgres@127.0.0.1:55432/pdf_search_test"
-pytest tests/test_api.py -v
-```
-
-### Reusable Bilingual RAG Evaluation Suite
-```powershell
-# Fast retrieval-only metrics (Recall@1, Recall@5, MRR)
+```bash
 python tests/rag_evaluation/run_evaluation.py --mode retrieval
-
-# Full end-to-end live Qwen3 4B evaluation (logs every required field)
 python tests/rag_evaluation/run_evaluation.py --mode full --doc-name Machinery_Rental_Agreement_Clean.pdf
 ```
-
-Results are saved to `tests/rag_evaluation/evaluation_report.json`.
