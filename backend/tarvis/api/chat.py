@@ -158,14 +158,14 @@ def chat_stream(payload: QuestionRequest, user: User) -> StreamingResponse:
         if conv["title"] == "New chat" and not conv["messages"]:
             conversations.update_conversation_title(conv_id, _chat_title(question.query))
     return StreamingResponse(
-        _answer_events(question, conv_id, user.id),
+        _answer_events(question, conv_id, user.id, is_retry=payload.skip_save_user),
         media_type="application/x-ndjson",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
 
 
 def _answer_events(
-    question: PreparedQuestion, conv_id: Optional[int], user_id: Optional[int]
+    question: PreparedQuestion, conv_id: Optional[int], user_id: Optional[int], *, is_retry: bool = False
 ) -> Iterator[str]:
     r = question.retrieval
     llm = question.use_ai and config.ENABLE_LLM_ANSWERS
@@ -179,6 +179,7 @@ def _answer_events(
                 mode="ai" if question.use_ai else "keyword",
                 sources=sources,
                 ai_error=error,
+                replace_last_answer=is_retry,
             )
 
     if r.ambiguous_documents:

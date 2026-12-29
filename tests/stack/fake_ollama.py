@@ -45,9 +45,9 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply({"embeddings": [embed(text) for text in body["input"]]})
         time.sleep(self.answer_seconds)
         prompt = body["messages"][-1]["content"]
-        passage = re.search(r"\[S1\] \([^)]*\)\n(.*?)(?:\n\n|\Z)", prompt, re.S)
-        text = passage.group(1).replace("\n", " ")[:200].rstrip(" ,:") if passage else "none"
-        answer = json.dumps({"answer": text, "sources": ["S1"], "status": "answered"})
+        passage = re.search(r"\[(S\d+)\] \([^)]*\)\n(.*?)(?:\n\n|\Z)", prompt, re.S)
+        text = passage.group(2).replace("\n", " ")[:200].rstrip(" ,:") if passage else "none"
+        answer = json.dumps({"answer": text, "sources": [passage.group(1) if passage else "S1"], "status": "answered"})
         self.reply(
             {
                 "message": {"content": answer},

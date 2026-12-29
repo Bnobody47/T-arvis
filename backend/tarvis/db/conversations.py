@@ -7,7 +7,7 @@ from typing import Any, Optional
 from psycopg.types.json import Jsonb
 
 from tarvis.core import config
-from tarvis.db.passages import get_chunks_by_ids
+from tarvis.db.passages import get_all_chunks_for_document, get_chunks_by_ids, plain_passage
 from tarvis.db.pool import get_connection
 
 
@@ -38,6 +38,17 @@ def _to_source_refs(sources: Optional[list[dict[str, Any]]]) -> Optional[list[di
     return refs
 
 
+def _same_place(ref: dict[str, Any], chunks: list[dict[str, Any]]) -> Optional[dict[str, Any]]:
+    """The passage that now stands where a saved source pointed: same page, then clause, then position."""
+    on_page = [c for c in chunks if c["page_number"] == ref.get("page_number")]
+    clause = ref.get("clause_number")
+    same_clause = [c for c in on_page if clause and c["clause_number"] == clause]
+    if not on_page:
+        return None
+    position = ref.get("chunk_index") or 0
+    return plain_passage(min(same_clause or on_page, key=lambda c: abs(c["chunk_index"] - position)))
+
+
 def _hydrate_message_sources(
     msgs: list[dict[str, Any]],
     workspace: Optional[str] = None,
@@ -50,6 +61,14 @@ def _hydrate_message_sources(
             if cid is not None:
                 needed_ids.append(int(cid))
     live = get_chunks_by_ids(list(set(needed_ids)), workspace=workspace) if needed_ids else {}
+    # Reading a file again gives its passages new ids. The document is still there, so find the same place.
+    moved = {
+        int(s["document_id"])
+        for msg in msgs
+        for s in msg.get("sources") or []
+        if s.get("document_id") is not None and s.get("chunk_id") not in live
+    }
+    current = {document_id: get_all_chunks_for_document(document_id, workspace) for document_id in moved}
 
     for msg in msgs:
         raw_sources = msg.get("sources")
@@ -59,6 +78,8 @@ def _hydrate_message_sources(
         for s in raw_sources:
             cid = s.get("chunk_id")
             live_chunk = live.get(int(cid)) if cid is not None else None
+            if live_chunk is None:
+                live_chunk = _same_place(s, current.get(s.get("document_id")) or [])
             if live_chunk is not None:
                 merged = dict(live_chunk)
                 for key in ("source_id", "match_type", "semantic_score", "matched_terms", "section_title", "article_number", "clause_number", "content_type"):
@@ -195,12 +216,22 @@ def append_message(
     mode: Optional[str] = None,
     sources: Optional[list[dict[str, Any]]] = None,
     ai_error: Optional[str] = None,
+    replace_last_answer: bool = False,
 ) -> dict[str, Any]:
     """Append a message storing only lightweight source refs (never full source text)."""
     source_refs = _to_source_refs(sources)
     with get_connection() as conn:
         with conn.transaction():
             with conn.cursor() as cur:
+                if replace_last_answer:
+                    cur.execute(
+                        """
+                        DELETE FROM messages WHERE role = 'assistant' AND id = (
+                            SELECT MAX(id) FROM messages WHERE conversation_id = %s
+                        );
+                        """,
+                        (int(conversation_id),),
+                    )
                 cur.execute(
                     """
                     INSERT INTO messages (conversation_id, role, content, mode, sources, ai_error)

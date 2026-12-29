@@ -1346,14 +1346,14 @@ def test_batch1_headers_headings_rewrite_rrf_and_conversations(
     loaded_data = loaded.json()
     assert loaded_data["title"].startswith("how many days of annual leave")
     roles = [m["role"] for m in loaded_data["messages"]]
-    assert roles == ["user", "assistant", "assistant"]
+    assert roles == ["user", "assistant"]
     assert loaded_data["messages"][1]["content"] == "16 days [Policy.pdf, Page 1]."
     assert len(loaded_data["messages"][1]["sources"]) == 1
 
     listed = client.get("/conversations").json()["conversations"]
     assert len(listed) == 1
     assert listed[0]["id"] == conv_id
-    assert listed[0]["message_count"] == 3
+    assert listed[0]["message_count"] == 2
 
     assert client.delete(f"/conversations/{conv_id}").status_code == 200
     assert client.get(f"/conversations/{conv_id}").status_code == 404

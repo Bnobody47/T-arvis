@@ -155,7 +155,7 @@ DATA_DIR: Path = Path(
 )
 ORIGINALS_DIR: Path = DATA_DIR / "originals"
 PDF_EXTRACTION_VERSION: Final[str] = "pdfplumber-v2"
-DOCX_EXTRACTION_VERSION: Final[str] = "docx-v3"
+DOCX_EXTRACTION_VERSION: Final[str] = "docx-v4"
 
 # Optional multi-user authentication & workspace isolation (false for single-user local dev)
 AUTH_ENABLED: bool = _parse_bool("AUTH_ENABLED", default=False)

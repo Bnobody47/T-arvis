@@ -135,10 +135,21 @@ _INTENT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 # ---------------------------------------------------------------------------
 
 _FOLLOWUP_ANAPHORA_RE = re.compile(
-    r"(?:\b(?:it|its|they|them|their|he|his|him|she|her|that|those|these|this\s+(?:clause|one|rule|section)|"
-    r"the\s+same|same\s+thing|above|previous|earlier|other\s+one|"
-    r"what\s+about|how\s+about|and\s+for|and\s+if|also)\b|"
-    r"(?<![\u1200-\u135A])(?:እሱ|እሷ|እነሱ|የእሱ|የእሷ|የእነሱ|ስለዚህ|በዚህ|በዛ|እንዲሁም|ደግሞ|ተጨማሪ))",
+    r"(?:\b(?:it|its|this\s+(?:clause|one|rule|section)|the\s+same|same\s+thing|other\s+one|"
+    r"(?:the\s+)?(?:above|previous|earlier)\s+(?:one|answer|question|clause|rule|section)|mentioned\s+(?:above|earlier)|"
+    r"what\s+about|how\s+about|and\s+for|and\s+if)\b|"
+    # "that" and "those" as pronouns, not as in "leave that exceeds ten days".
+    r"(?:^|\b(?:is|was|are|were|does|do|did|has|if|when|why|how|about|for|of|to|with|before|after|by|than|and|explain)\s+)"
+    r"(?:that|those|these)\b|"
+    r"(?<![\u1200-\u135A])(?:እሱ|እሷ|እነሱ|የእሱ|የእሷ|የእነሱ|ስለዚህ|እንዲሁም|ደግሞ|"
+    r"(?:በዚህ|በዛ)(?!\s*(?:ውል|ሰነድ|ስምምነት|መመሪያ|ፋይል|ፖሊሲ))))",
+    re.IGNORECASE,
+)
+
+_PERSON_PRONOUN_RE = re.compile(r"\b(?:they|them|their|he|his|him|she|her)\b", re.IGNORECASE)
+_PERSON_RE = re.compile(
+    r"\b(?:employee|worker|staff|manager|member|contractor|part(?:y|ie)|customer|client|tenant|landlord|lessee|"
+    r"lessor|buyer|seller|supplier|director|student|visitor|person|people|company|companie)s?\b",
     re.IGNORECASE,
 )
 
@@ -165,11 +176,41 @@ _BAD_ASSISTANT_HISTORY_RE = re.compile(
     re.IGNORECASE,
 )
 
-_SHORT_ELLIPTICAL_FOLLOWUP_RE = re.compile(
-    r"^(?:and|but|or|within|in|for|by|on|at|what\s+if|how\s+long|when|who|how\s+much|"
-    r"በስንት|ስንት\s*ሰዓት|ስንት\s*ሰአት|በምን|ለምን|መቼ|እንዴት|እና|ታዲያ)\b",
+_CONNECTOR_START_RE = re.compile(r"^(?:and|but|or|እና|ታዲያ)\b", re.IGNORECASE)
+_PREPOSITION_START_RE = re.compile(r"^(?:within|in|for|by|on|at)\b", re.IGNORECASE)
+_QUESTION_START_RE = re.compile(
+    r"^(?:what\s+if|how\s+long|when|who|how\s+much|በስንት|ስንት\s*(?:ሰዓት|ሰአት|ቀን)|በምን|ለምን|መቼ|እንዴት)\b",
     re.IGNORECASE,
 )
+# "How long is probation?" is complete, "Who is responsible?" is not.
+_ASKS_ABOUT_A_THING_RE = re.compile(
+    r"\b(?:is|are|was|were)\s+(?!(?:responsible|liable|required|needed|allowed|paid|due|eligible|exempt)\b)\w+",
+    re.IGNORECASE,
+)
+
+
+def _is_fragment(question: str) -> bool:
+    """A short question that only makes sense after the previous one."""
+    if len(question.split()) > 5:
+        return False
+    size = len(tokenize_searchable(question, drop_stop_words=True))
+    if _CONNECTOR_START_RE.match(question):
+        return size <= 3
+    if _PREPOSITION_START_RE.match(question):
+        return size <= 2
+    if not _QUESTION_START_RE.match(question):
+        return False
+    if contains_ethiopic(question):
+        return size <= 3  # the question word itself is counted here
+    return size == 0 or (size == 1 and not _ASKS_ABOUT_A_THING_RE.search(question))
+
+
+def _refers_back(question: str) -> bool:
+    if _FOLLOWUP_ANAPHORA_RE.search(question):
+        return True
+    pronoun = _PERSON_PRONOUN_RE.search(question)
+    # "Can an employee carry over their leave?" explains its own pronoun.
+    return bool(pronoun and not _PERSON_RE.search(question[: pronoun.start()]))
 
 
 def classify_language(query: str, amharic_answer_mode: str = "auto") -> dict[str, Any]:
@@ -362,12 +403,7 @@ def classify_conversation_dependency(
         }
 
     # 4. Short follow-up containing anaphora or elliptical fragment
-    words = cleaned.split()
-    tokens = tokenize_searchable(cleaned, drop_stop_words=True)
-    has_anaphora = bool(_FOLLOWUP_ANAPHORA_RE.search(cleaned))
-    is_elliptical = len(words) <= 5 and bool(_SHORT_ELLIPTICAL_FOLLOWUP_RE.match(cleaned)) and len(tokens) <= 3
-
-    if (has_anaphora and len(words) <= 10) or is_elliptical:
+    if _is_fragment(cleaned) or (len(cleaned.split()) <= 10 and _refers_back(cleaned)):
         prev_q = _last_user_question(clean_hist)
         if prev_q:
             prev_tokens = tokenize_searchable(prev_q, drop_stop_words=True)

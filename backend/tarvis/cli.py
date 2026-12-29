@@ -8,8 +8,9 @@ import os
 import sys
 
 from tarvis.core import config
-from tarvis.db import jobs, schema, users, vectors
+from tarvis.db import documents, jobs, schema, users, vectors
 from tarvis.db.pool import close_pool
+from tarvis.ingestion import storage
 
 
 def _create_first_admin() -> None:
@@ -38,6 +39,7 @@ def main() -> int:
     admin = sub.add_parser("create-admin", help="add an admin account")
     admin.add_argument("username")
     sub.add_parser("reindex", help="queue every document that the embedding model does not cover")
+    sub.add_parser("reread", help="read files again that an older version of T-arvis has read")
     reset = sub.add_parser("reset-database", help="delete ALL data")
     reset.add_argument("--confirm", metavar="DATABASE_NAME", required=True)
     args = parser.parse_args()
@@ -54,6 +56,14 @@ def main() -> int:
             for doc in missing:
                 jobs.queue_embedding(doc["id"], doc["workspace"], doc["chunk_count"])
             print(f"Queued {len(missing)} document(s).")
+        elif args.command == "reread":
+            outdated = documents.read_by_older_version()
+            available = [doc for doc in outdated if storage.path_for(doc["original_path"])]
+            for doc in available:
+                documents.requeue_document(doc["id"], doc["workspace"])
+            print(f"Queued {len(available)} document(s).")
+            if len(outdated) > len(available):
+                print(f"{len(outdated) - len(available)} have no stored original. Please upload them again.")
         elif args.command == "reset-database":
             if args.confirm != schema.database_name():
                 print(f"Not reset: the database is named '{schema.database_name()}'.", file=sys.stderr)

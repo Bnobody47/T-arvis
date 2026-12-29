@@ -8,6 +8,7 @@ from typing import Any, Optional
 from psycopg.errors import UniqueViolation
 from psycopg.types.json import Jsonb
 
+from tarvis.core import config
 from tarvis.db import jobs
 from tarvis.db.pool import get_connection
 from tarvis.nlp.amharic_nlp import normalize_ethiopic_orthography
@@ -54,6 +55,20 @@ def create_queued_document(
             return dict(doc), job
     except UniqueViolation as exc:
         raise DuplicateDocumentError("This document has already been uploaded.") from exc
+
+
+def read_by_older_version() -> list[dict[str, Any]]:
+    """Documents whose text was taken out by an earlier version of the reader."""
+    with get_connection() as conn:
+        return conn.execute(
+            """
+            SELECT id, workspace, filename, original_path FROM documents
+            WHERE extraction_version IS DISTINCT FROM
+                  CASE WHEN file_type = 'pdf' THEN %s ELSE %s END
+            ORDER BY id;
+            """,
+            (config.PDF_EXTRACTION_VERSION, config.DOCX_EXTRACTION_VERSION),
+        ).fetchall()
 
 
 def requeue_document(document_id: int, workspace: str) -> dict[str, Any]:

@@ -326,9 +326,15 @@ def _build_chat_request(
     supplied: Optional[dict[str, str]] = None,
     dependency_info: Optional[dict[str, Any]] = None,
     extra_instruction: str = "",
+    max_passages: Optional[int] = None,
 ) -> tuple[str, dict[str, Any], str, list[str]]:
     """Build the Ollama /api/chat URL, payload, target language, and history questions."""
-    numbered = attach_source_ids(passages[: config.AI_MAX_CONTEXT_PASSAGES])
+    max_passages = max_passages or config.AI_MAX_CONTEXT_PASSAGES
+    # Passages that already have source ids keep them, so a citation means the same everywhere.
+    if all(p.get("source_id") for p in passages):
+        numbered = passages[:max_passages]
+    else:
+        numbered = attach_source_ids(passages[:max_passages])
     analysis = analyze_question(query, amharic_answer_mode=config.AMHARIC_ANSWER_MODE)
     response_language = analysis["response_language"]
 
@@ -507,6 +513,7 @@ def generate_answer_with_meta(
     history: Optional[list[dict[str, str]]] = None,
     *,
     dependency_info: Optional[dict[str, Any]] = None,
+    max_passages: Optional[int] = None,
 ) -> tuple[str, dict[str, Any]]:
     """Invoke Qwen3 4B with structured output validation and one targeted retry."""
     if not passages:
@@ -525,10 +532,12 @@ def generate_answer_with_meta(
         history=history,
         supplied=supplied,
         dependency_info=dependency_info,
+        max_passages=max_passages,
     )
 
     if not config.ENABLE_RESPONSE_VALIDATION:
-        return _post_chat(endpoint, body)
+        text, usage = _post_chat(endpoint, body)
+        return text, {**usage, "source_ids": list(supplied)}
 
     usage: dict[str, Any] = {}
     last_reason = "unknown"
@@ -551,6 +560,7 @@ def generate_answer_with_meta(
             usage["status"] = status
             usage["validation_passed"] = True
             usage["attempts"] = attempt + 1
+            usage["source_ids"] = list(supplied)
             if status == "insufficient_evidence":
                 ans = check["answer"] or build_insufficient_evidence_message(query)
                 return ans, {**usage, "no_evidence": True}
@@ -568,6 +578,7 @@ def generate_answer_with_meta(
                 supplied=supplied,
                 dependency_info={"dependency": "independent", "use_history": False, "retrieval_query": query, "relevant_history": []},
                 extra_instruction=amharic_qa.corrective_instruction(last_reason, response_language),
+                max_passages=max_passages,
             )
 
     return build_validation_failure_message(query), {
@@ -864,6 +875,14 @@ def answer_with_ollama(
         }
 
 
+def _shorten(text: str, limit: int) -> str:
+    flat = " ".join(text.split())
+    return flat if len(flat) <= limit else flat[:limit].rsplit(" ", 1)[0] + "…"
+
+
+SUMMARY_BATCH_PASSAGES = 12
+
+
 def summarize_document_staged(
     filename: str,
     chunks: list[dict[str, Any]],
@@ -891,7 +910,7 @@ def summarize_document_staged(
     cur_len = 0
     for c in numbered:
         c_len = len(str(c.get("content", "")))
-        if cur_batch and cur_len + c_len > max_batch_chars:
+        if cur_batch and (cur_len + c_len > max_batch_chars or len(cur_batch) >= SUMMARY_BATCH_PASSAGES):
             batches.append(cur_batch)
             cur_batch = []
             cur_len = 0
@@ -930,18 +949,26 @@ def summarize_document_staged(
         }
 
     stage_notes: list[str] = []
-    any_incomplete = False
+    read_ids: set[str] = set()
     for b_idx, batch in enumerate(batches, start=1):
         prompt_q = (
             f"Summarize the key facts, obligations, dates, and amounts in part {b_idx} "
             f"of {len(batches)} of '{filename}' concisely in bullet points."
         )
-        note, usage = generate_answer_with_meta(prompt_q, batch, history=None)
-        if usage.get("incomplete"):
-            any_incomplete = True
-        stage_notes.append(
-            f"Part {b_idx} (pages {batch[0]['page_number']}-{batch[-1]['page_number']}):\n{note}"
-        )
+        note, usage = generate_answer_with_meta(prompt_q, batch, history=None, max_passages=len(batch))
+        if usage.get("withheld") or usage.get("no_evidence") or usage.get("incomplete"):
+            # Say so and show the text itself instead of a summary that could be wrong.
+            excerpts = [
+                f"- {_shorten(str(c.get('content') or ''), 160)} [{c['source_id']}]" for c in batch[:4]
+            ]
+            note = "\n".join(["*This part could not be summarized reliably. It begins with:*", *excerpts])
+        else:
+            read_ids.update(usage.get("source_ids") or [])
+        first, last = batch[0]["page_number"], batch[-1]["page_number"]
+        pages = f"page {first}" if first == last else f"pages {first}-{last}"
+        stage_notes.append(f"**Part {b_idx} ({pages})**\n\n{note}")
+    any_incomplete = len(read_ids) < len(numbered)
+    pages_covered = sorted({int(c["page_number"]) for c in numbered if c["source_id"] in read_ids})
 
     final_text = "\n\n".join(stage_notes)
     if skipped_pages:

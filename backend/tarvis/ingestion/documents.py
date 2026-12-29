@@ -18,15 +18,18 @@ import subprocess
 import tempfile
 import xml.etree.ElementTree as ET
 import zipfile
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final
 
 from tarvis.core.config import CHUNK_OVERLAP, CHUNK_SIZE, DOCX_EXTRACTION_VERSION, MAX_FILE_SIZE_BYTES
 from tarvis.ingestion.pdf import (
+    _ARTICLE_NUM_EXTRACT_RE,
     EmptyPDFTextError,
     FileTooLargeError,
     InvalidPDFError,
     PDFProcessingError,
+    _is_article_heading,
     build_chunk_record,
     chunk_text,
     compute_sha256,
@@ -35,6 +38,7 @@ from tarvis.ingestion.pdf import (
     normalize_page_text,
     sanitize_filename,
 )
+from tarvis.nlp.document_names import find_named_documents
 
 SUPPORTED_EXTENSIONS: Final[tuple[str, ...]] = (".pdf", ".docx", ".doc")
 PDF_MAGIC_BYTES: Final[bytes] = b"%PDF-"
@@ -312,16 +316,23 @@ def _extract_table_text(tbl_elem: ET.Element) -> str:
     return "\n".join(rows).strip()
 
 
-def _paginate_logical_blocks(blocks: list[str], target_chars: int = LOGICAL_PAGE_CHARS) -> list[str]:
+@dataclass
+class _Block:
+    text: str
+    headings: tuple[str, ...]  # the open headings, outermost first
+    is_heading: bool = False
+
+
+def _paginate_logical_blocks(blocks: list[_Block], target_chars: int = LOGICAL_PAGE_CHARS) -> list[list[_Block]]:
     """Group paragraphs into logical pages when a .docx lacks page-break markers."""
-    pages: list[str] = []
-    current: list[str] = []
+    pages: list[list[_Block]] = []
+    current: list[_Block] = []
     current_len = 0
 
     for block in blocks:
-        block_len = len(block)
+        block_len = len(block.text)
         if current and current_len + block_len + 2 > target_chars:
-            pages.append("\n\n".join(current))
+            pages.append(current)
             current = [block]
             current_len = block_len
         else:
@@ -329,8 +340,35 @@ def _paginate_logical_blocks(blocks: list[str], target_chars: int = LOGICAL_PAGE
             current_len += block_len + (2 if len(current) > 1 else 0)
 
     if current:
-        pages.append("\n\n".join(current))
+        pages.append(current)
     return pages
+
+
+def _split_into_sections(blocks: list[_Block]) -> list[tuple[tuple[str, ...], str]]:
+    """(headings, text) for each run of paragraphs under one heading. A heading without text of its own
+    stays with the section that follows it."""
+    sections: list[tuple[tuple[str, ...], str]] = []
+    texts: list[str] = []
+    headings: tuple[str, ...] = ()
+    has_body = False
+    for block in blocks:
+        if has_body and block.headings != headings:
+            sections.append((headings, "\n\n".join(texts)))
+            texts, has_body = [], False
+        texts.append(block.text)
+        headings = block.headings
+        has_body = has_body or not block.is_heading
+    if texts:
+        sections.append((headings, "\n\n".join(texts)))
+    return sections
+
+
+def _article_of(headings: tuple[str, ...]) -> str | None:
+    for heading in reversed(headings):
+        match = _ARTICLE_NUM_EXTRACT_RE.search(heading)
+        if match:
+            return match.group(1)
+    return None
 
 
 def extract_and_chunk_docx_report(
@@ -368,15 +406,15 @@ def extract_and_chunk_docx_report(
     if body is None:
         raise EmptyDocumentTextError()
 
-    pages_blocks: list[list[str]] = [[]]
+    pages_blocks: list[list[_Block]] = [[]]
     saw_page_break = False
     num_counters: dict[tuple[str, str], int] = {}
     heading_path: list[str] = []
 
-    def _push_block(block_text: str) -> None:
+    def _push_block(block_text: str, *, is_heading: bool = False) -> None:
         cleaned = block_text.strip()
         if cleaned:
-            pages_blocks[-1].append(cleaned)
+            pages_blocks[-1].append(_Block(cleaned, tuple(heading_path), is_heading))
 
     def _new_page() -> None:
         nonlocal saw_page_break
@@ -399,10 +437,12 @@ def extract_and_chunk_docx_report(
                     pending.append(val)
             if pending:
                 text_val = "".join(pending).strip()
+                if h_level is None and _is_article_heading(text_val) and text_val[-1] not in ".;,።፤፣":
+                    h_level = 1  # typed as normal text, which is common in contracts
                 if h_level is not None and text_val:
                     heading_path = heading_path[: max(0, h_level - 1)]
                     heading_path.append(text_val)
-                    _push_block(text_val)
+                    _push_block(text_val, is_heading=True)
                 elif text_val:
                     _push_block(text_val)
         elif child.tag == _W_TBL:
@@ -414,7 +454,7 @@ def extract_and_chunk_docx_report(
         all_blocks = pages_blocks[0]
         raw_pages = _paginate_logical_blocks(all_blocks)
     else:
-        raw_pages = ["\n\n".join(blocks) for blocks in pages_blocks if blocks]
+        raw_pages = [blocks for blocks in pages_blocks if blocks]
 
     page_count = max(1, len(raw_pages)) if raw_pages else 0
     chunks: list[dict[str, int | str]] = []
@@ -424,23 +464,23 @@ def extract_and_chunk_docx_report(
             "This Word document has no explicit page breaks; page numbers are estimated sections."
         )
 
-    for page_number, raw_page in enumerate(raw_pages, start=1):
-        normalized = normalize_page_text(raw_page)
-        if not normalized:
-            continue
-        sec_title = heading_path[-1] if heading_path else None
-        for chunk_index, content in enumerate(
-            chunk_text(normalized, chunk_size=chunk_size, chunk_overlap=chunk_overlap)
-        ):
-            chunks.append(
-                build_chunk_record(
-                    page_number=page_number,
-                    chunk_index=chunk_index,
-                    content=content,
-                    section_title=sec_title,
-                    extraction_version=DOCX_EXTRACTION_VERSION,
+    for page_number, blocks in enumerate(raw_pages, start=1):
+        chunk_index = 0
+        for headings, text in _split_into_sections(blocks):
+            for content in chunk_text(
+                normalize_page_text(text), chunk_size=chunk_size, chunk_overlap=chunk_overlap
+            ):
+                chunks.append(
+                    build_chunk_record(
+                        page_number=page_number,
+                        chunk_index=chunk_index,
+                        content=content,
+                        section_title=headings[-1] if headings else None,
+                        article_number=_article_of(headings),
+                        extraction_version=DOCX_EXTRACTION_VERSION,
+                    )
                 )
-            )
+                chunk_index += 1
 
     if not chunks:
         raise EmptyDocumentTextError()
@@ -633,36 +673,10 @@ def infer_document_scope_from_query(
     """
     if not query or len(documents) < 2:
         return None, []
-
-    def _tokens(text: str) -> set[str]:
-        out: set[str] = set()
-        for raw in _DOC_TOKEN_RE.findall(text):
-            low = raw.lower()
-            if low in _SAFE_DOC_FILENAME_STOP_WORDS:
-                continue
-            # Keep Ethiopic tokens >= 2 chars and Latin tokens >= 4 chars.
-            if any("\u1200" <= ch <= "\u137F" for ch in low):
-                out.add(low)
-            elif len(low) >= 4:
-                out.add(_light_stem(low))
-        return out
-
-    query_tokens = _tokens(query)
-    if not query_tokens:
-        return None, []
-
-    matched_docs: list[dict] = []
-    for doc in documents:
-        stem = Path(str(doc.get("filename") or "")).stem
-        stem_tokens = _tokens(stem)
-        if stem_tokens and (query_tokens & stem_tokens):
-            matched_docs.append(doc)
-
-    if len(matched_docs) == 1:
-        return int(matched_docs[0]["id"]), []
-    if len(matched_docs) > 1:
-        return None, matched_docs
-    return None, []
+    named = find_named_documents(query, documents)
+    if len(named) == 1:
+        return int(named[0]["id"]), []
+    return None, named
 
 
 def infer_document_id_from_query(
@@ -676,7 +690,7 @@ def infer_document_id_from_query(
 
 _SCOPE_PHRASE_EN_RE = re.compile(
     r"\b(?:in|from|inside)\s+(?:the\s+)?[a-z0-9_.\- ]{2,40}?\s+"
-    r"(?:file|doc|docx|pdf|document|contract|manual|agreement)\b",
+    r"(?:file|doc|docx|pdf|document|contract|manual|agreement|policy|handbook|report|guide|lease)\b",
     re.IGNORECASE,
 )
 

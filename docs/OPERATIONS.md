@@ -87,6 +87,7 @@ receives the existing chats and documents.
 ```bash
 docker compose exec api python -m tarvis.cli create-admin NAME   # also the way back in if locked out
 docker compose exec api python -m tarvis.cli reindex             # after changing EMBEDDING_MODEL
+docker compose exec api python -m tarvis.cli reread              # after an upgrade that improves reading
 ```
 
 ## Changing the code

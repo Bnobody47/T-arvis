@@ -15,7 +15,7 @@ PASSAGE_COLUMNS = """c.id, c.document_id, d.filename, d.file_type, c.page_number
 
 def passage_fields(row: dict[str, Any]) -> dict[str, Any]:
     return {
-        "chunk_id": int(row["id"]),
+        "chunk_id": int(row["id"] if "id" in row else row["chunk_id"]),
         "document_id": int(row["document_id"]),
         "filename": row["filename"],
         "file_type": row["file_type"],

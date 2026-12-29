@@ -21,7 +21,7 @@ export default function SummaryDialog({ document: doc, onClose }) {
     <Dialog title={`Summary of ${doc.filename}`} onClose={onClose} wide>
       <Banner>{error}</Banner>
       {result ? (
-        <MarkdownMessage content={result.summary} sources={[]} />
+        <MarkdownMessage content={result.summary} sources={result.sources} />
       ) : (
         !error && (
           <div className="thinking-inline">

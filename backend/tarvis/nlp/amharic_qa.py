@@ -10,9 +10,7 @@ IMPORTANT:
   4. No leaked internal reasoning, thinking tags, raw JSON, or prompt instructions
   5. No echoed current question or previous user question (normalized similarity)
   6. Valid cited source IDs existing in supplied evidence
-  7. Numeric grounding (numbers in answer must exist in supporting evidence)
-  8. Opposing-role consistency sanity check (never flip lessor/lessee, etc.)
-  9. Preservation of conditional/negation markers when evidence is strictly conditional
+  7. Agreement with the cited sources: numbers, names, contacts, parties and negation (grounding.py)
 """
 
 from __future__ import annotations
@@ -21,13 +19,10 @@ import json
 import re
 from typing import Any, Final
 
+from tarvis.nlp import grounding
 from tarvis.nlp.amharic_nlp import (
     contains_ethiopic,
-    detect_roles,
-    ethiopic_numerals_to_ascii,
     ethiopic_ratio,
-    has_conditional,
-    has_negation,
     normalize_for_comparison,
     tokenize_searchable,
 )
@@ -52,8 +47,6 @@ _REASONING_OR_PROMPT_RE: Final[re.Pattern[str]] = re.compile(
     re.IGNORECASE,
 )
 
-_NUMBER_TOKEN_RE: Final[re.Pattern[str]] = re.compile(r"\d+(?:[.,]\d+)*")
-
 
 def answer_schema(source_ids: list[str]) -> dict[str, Any]:
     """Structured JSON schema enforcing answer + supporting source IDs + status."""
@@ -74,14 +67,6 @@ def answer_schema(source_ids: list[str]) -> dict[str, Any]:
             },
         },
     }
-
-
-def _extract_numbers(text: str) -> set[str]:
-    converted = ethiopic_numerals_to_ascii(text or "")
-    out: set[str] = set()
-    for raw in _NUMBER_TOKEN_RE.findall(converted):
-        out.add(raw.replace(",", ""))
-    return out
 
 
 def _looks_like_question_echo(answer: str, candidate_questions: list[str]) -> bool:
@@ -113,25 +98,6 @@ def _looks_like_question_echo(answer: str, candidate_questions: list[str]) -> bo
                 overlap = len(q_tokens & ans_tokens) / max(len(q_tokens | ans_tokens), 1)
                 if overlap >= 0.72:
                     return True
-    return False
-
-
-def _role_reversal_detected(answer: str, evidence: str, query: str) -> bool:
-    """Flag obvious single-party inversion (e.g. evidence assigns lessor, answer assigns lessee)."""
-    # Only flag when evidence contains EXACTLY one side of a role pair and answer uses ONLY the opposite side.
-    ev_roles = detect_roles(evidence)
-    ans_roles = detect_roles(answer)
-    q_roles = detect_roles(query)
-    for pair_key, ev_sides in ev_roles.items():
-        if len(ev_sides) != 1:
-            continue
-        ans_sides = ans_roles.get(pair_key, set())
-        if len(ans_sides) != 1:
-            continue
-        ev_side = next(iter(ev_sides))
-        ans_side = next(iter(ans_sides))
-        if ev_side != ans_side and pair_key not in q_roles:
-            return True
     return False
 
 
@@ -202,7 +168,8 @@ def validate_structured_response(
             seen_sids.add(ref)
             clean_sources.append(ref)
 
-    answer = " ".join(raw_answer.split()).strip()
+    # Keep line breaks, so lists stay lists.
+    answer = "\n".join(line for line in (" ".join(ln.split()) for ln in raw_answer.splitlines()) if line)
     # Strip any duplicate inline [S#] brackets inside answer before re-appending canonical citations.
     answer = re.sub(r"\s*\[S\d+(?:\s*,\s*S\d+)*\]", "", answer).strip()
 
@@ -269,20 +236,9 @@ def validate_structured_response(
         if not re.search(r"[A-Za-z]{2,}", answer):
             return {"valid": False, "reason": "wrong_language_expected_en", "status": raw_status, "answer": "", "sources": []}
 
-    # Numeric grounding: every numeric token in answer must appear in cited evidence (or query).
-    ans_nums = _extract_numbers(answer)
-    ev_nums = _extract_numbers(evidence) | _extract_numbers(query)
-    ungrounded_nums = ans_nums - ev_nums
-    if ungrounded_nums:
-        return {"valid": False, "reason": f"ungrounded_numbers:{','.join(sorted(ungrounded_nums))}", "status": raw_status, "answer": "", "sources": []}
-
-    # Opposing-role consistency check.
-    if _role_reversal_detected(answer, evidence, query):
-        return {"valid": False, "reason": "role_reversal", "status": raw_status, "answer": "", "sources": []}
-
-    # Light completeness check for strictly conditional yes/no claims (no false positives on prose).
-    _ = has_conditional(evidence)
-    _ = has_negation(evidence)
+    problem = grounding.find_problem(answer, evidence, query)
+    if problem:
+        return {"valid": False, "reason": problem, "status": raw_status, "answer": "", "sources": []}
 
     # Reject bare article/section headings returned instead of an actual answer.
     if (
@@ -331,12 +287,17 @@ def validate(
 
 def corrective_instruction(reason: str, response_language: str = "am") -> str:
     """Return a concise single-retry corrective hint targeted at the specific failure reason."""
+    reason = reason.split(":")[0]
     if response_language == "am":
         hints = {
             "wrong_language_expected_am": "መልስህን በግልጽ አማርኛ ብቻ ጻፍ። በእንግሊዝኛ አትጻፍ።",
             "question_echo": "ጥያቄውን አትድገም። በሰነዱ ላይ ያለውን ቀጥተኛ መልስ ብቻ ጻፍ።",
             "reasoning_or_prompt_leak": "የአስተሳሰብ ሂደትህን ወይም መመሪያውን አታሳይ። የመጨረሻውን መልስ ብቻ ስጥ።",
             "role_reversal": "የተለያዩ ወገኖችን ሚና እና ግዴታ በሰነዱ መሠረት በትክክል ጠብቅ።",
+            "negation_mismatch": "ሰነዱ የሚፈቅደውን እና የሚከለክለውን በትክክል ጠብቅ፤ አሉታዊውን ወደ አዎንታዊ አትቀይር።",
+            "ungrounded_numbers": "በምንጮቹ ውስጥ ያሉትን ቁጥሮች ብቻ ተጠቀም።",
+            "ungrounded_name": "በምንጮቹ ውስጥ ያሉትን ስሞች ብቻ ተጠቀም።",
+            "ungrounded_contact": "አድራሻዎችን ከምንጮቹ ላይ በትክክል ገልብጥ።",
             "missing_sources": "በ sources ውስጥ መልሱን የሚደግፉትን የምንጭ መለያዎች (ለምሳሌ S1) አስገባ።",
             "invalid_source_id": "ከቀረቡት የምንጭ መለያዎች ብቻ ተጠቀም።",
             "incomplete_sentence": "ሙሉና አጭር ዓረፍተ ነገር ብቻ ጻፍ።",
@@ -348,6 +309,10 @@ def corrective_instruction(reason: str, response_language: str = "am") -> str:
         "question_echo": "Do not repeat the question. Write only the direct factual answer.",
         "reasoning_or_prompt_leak": "Do not show reasoning or instructions. Return only the final answer.",
         "role_reversal": "Preserve each party's exact role and responsibility from the evidence.",
+        "negation_mismatch": "Keep every 'not' and every prohibition exactly as in the evidence.",
+        "ungrounded_numbers": "Use only numbers that appear in the evidence.",
+        "ungrounded_name": "Use only names that appear in the evidence.",
+        "ungrounded_contact": "Copy email and web addresses exactly from the evidence.",
         "missing_sources": "Include supporting source IDs (e.g. S1) inside sources.",
         "invalid_source_id": "Use only the source IDs supplied in the prompt.",
         "incomplete_sentence": "Write one complete, concise factual answer.",

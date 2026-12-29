@@ -63,7 +63,7 @@ User Question
   → Evidence-Based Reranking, Deduplication & Neighbor Expansion
   → Token-Budgeted Context Construction (original text + article/clause/table metadata)
   → Local Qwen3 4B Generation (native /api/chat, structured JSON schema)
-  → Strict Validation (language, echo, reasoning, citations, numbers, opposing roles) + 1 retry
+  → Strict Validation (language, echo, reasoning, citations, numbers, names, negation, opposing roles) + 1 retry
   → Final Answer with File · Page · Article/Clause Citations
 ```
 
