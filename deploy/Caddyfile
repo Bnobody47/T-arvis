@@ -1,0 +1,28 @@
+{
+	admin off
+}
+
+# ":80" for local use. Set SITE_ADDRESS to a domain name and Caddy gets an HTTPS certificate itself.
+{$SITE_ADDRESS::80} {
+	header {
+		X-Content-Type-Options nosniff
+		Referrer-Policy same-origin
+		Content-Security-Policy "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
+		-Server
+	}
+
+	handle /api/* {
+		request_body {
+			max_size {$MAX_UPLOAD:30MB}
+		}
+		reverse_proxy api:8000 {
+			# Send each piece of an answer to the browser as soon as it is written.
+			flush_interval -1
+		}
+	}
+
+	handle {
+		encode zstd gzip
+		reverse_proxy web:3000
+	}
+}

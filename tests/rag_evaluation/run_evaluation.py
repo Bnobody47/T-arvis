@@ -16,9 +16,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import io
 import json
-import os
 from pathlib import Path
 import re
 import sys
@@ -33,12 +31,12 @@ if str(BACKEND_DIR) not in sys.path:
 
 sys.stdout.reconfigure(encoding="utf-8", line_buffering=True)
 
-import ai_service  # noqa: E402
-from amharic_nlp import ethiopic_ratio, normalize_for_comparison  # noqa: E402
-import config  # noqa: E402
-import db  # noqa: E402
-from main import _retrieve_passages  # noqa: E402
-from query_engine import (  # noqa: E402
+from tarvis.ai import service as ai_service  # noqa: E402
+from tarvis.nlp.amharic_nlp import ethiopic_ratio, normalize_for_comparison  # noqa: E402
+from tarvis.core import config  # noqa: E402
+from tarvis.db.documents import list_documents  # noqa: E402
+from tarvis.retrieval.pipeline import retrieve_passages  # noqa: E402
+from tarvis.nlp.query_engine import (  # noqa: E402
     analyze_question,
     classify_conversation_dependency,
     expand_query_deterministic,
@@ -134,8 +132,8 @@ def evaluate_question(
     exp_terms = expand_query_deterministic(retrieval_q, analysis) if config.ENABLE_QUERY_EXPANSION else []
 
     t0 = time.time()
-    results, used_fb, scoped_id, scoped_name, _ambig, ret_mode, ret_warn, _conflicts = _retrieve_passages(
-        cleaned_query=retrieval_q,
+    found = retrieve_passages(
+        retrieval_q,
         top_k=max(config.SEARCH_TOP_K, config.AI_MAX_CONTEXT_PASSAGES),
         requested_document_id=doc_id,
         use_ai=True,
@@ -143,6 +141,7 @@ def evaluate_question(
         analysis=analysis,
         expanded_terms=exp_terms,
     )
+    results, scoped_id, scoped_name = found.results, found.scoped_document_id, found.scoped_filename
     ret_dt = time.time() - t0
 
     rank = _hit_rank(
@@ -161,8 +160,8 @@ def evaluate_question(
         "retrieval_query": retrieval_q,
         "expanded_terms": exp_terms,
         "selected_document": scoped_name or (results[0]["filename"] if results else None),
-        "retrieval_mode": ret_mode,
-        "retrieval_warning": ret_warn,
+        "retrieval_mode": found.mode,
+        "retrieval_warning": found.warning,
         "retrieved_chunk_ids": [r["chunk_id"] for r in results],
         "retrieved_page_numbers": [r["page_number"] for r in results],
         "retrieved_clause_numbers": [r.get("clause_number") for r in results],
@@ -189,7 +188,7 @@ def evaluate_question(
     resp = ai_service.answer_with_ollama(
         query=q,
         passages=results,
-        used_fallback_context=used_fb,
+        used_fallback_context=found.used_fallback_context,
         scoped=scoped_id is not None,
         history=hist,
         dependency_info=dep,
@@ -304,7 +303,7 @@ def main() -> int:
     parser.add_argument("--out", default=str(HERE / "evaluation_report.json"))
     args = parser.parse_args()
 
-    docs = db.list_documents()
+    docs = list_documents()
     target_doc = next((d for d in docs if d["filename"] == args.doc_name), None)
     doc_id = int(target_doc["id"]) if target_doc else None
 

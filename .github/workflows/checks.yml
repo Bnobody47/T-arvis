@@ -1,0 +1,53 @@
+name: checks
+on:
+  push: { branches: [main] }
+  pull_request:
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      db:
+        image: pgvector/pgvector:pg17
+        env: { POSTGRES_USER: tarvis, POSTGRES_PASSWORD: tarvis, POSTGRES_DB: tarvis_test }
+        ports: ["5439:5432"]
+        options: --health-cmd "pg_isready -h 127.0.0.1 -U tarvis" --health-interval 3s --health-retries 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.13", cache: pip, cache-dependency-path: backend/requirements.lock }
+      - run: pip install --require-hashes -r backend/requirements.lock
+      - run: pip install "pytest>=8,<10" "ruff>=0.8"
+      - run: ruff check .
+      - run: pytest
+
+  frontend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults: { run: { working-directory: frontend } }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 24, cache: npm, cache-dependency-path: frontend/package-lock.json }
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run build
+
+  # Starts everything the way a user does, with a stand-in for Ollama.
+  stack:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 tests/stack/fake_ollama.py --host 0.0.0.0 &
+      - run: ./start.sh
+        env: { OLLAMA_BASE_URL: "http://host.docker.internal:11499" }
+      - run: python3 tests/stack/smoke.py
+      - if: failure()
+        run: docker compose logs --tail 200
