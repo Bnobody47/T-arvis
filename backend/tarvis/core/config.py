@@ -154,8 +154,8 @@ DATA_DIR: Path = Path(
     (os.getenv("DATA_DIR") or str(BACKEND_DIR / "storage")).strip()
 )
 ORIGINALS_DIR: Path = DATA_DIR / "originals"
-PDF_EXTRACTION_VERSION: Final[str] = "pdfplumber-v2"
-DOCX_EXTRACTION_VERSION: Final[str] = "docx-v4"
+PDF_EXTRACTION_VERSION: Final[str] = "pdfplumber-v3"
+DOCX_EXTRACTION_VERSION: Final[str] = "docx-v5"
 
 # Optional multi-user authentication & workspace isolation (false for single-user local dev)
 AUTH_ENABLED: bool = _parse_bool("AUTH_ENABLED", default=False)

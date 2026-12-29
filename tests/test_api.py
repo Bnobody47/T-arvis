@@ -1468,7 +1468,7 @@ def test_phase1_scope_lock_no_fallback_clauses_spacing_warnings_and_guards(
     all_chunks: list[tuple[int, str]] = []
     for pno, txt in enumerate(pages_am, start=1):
         p_chunks, active = _chunk_structured_page(txt, active, chunk_size=1200, chunk_overlap=150)
-        for item in p_chunks:
+        for _title, item in p_chunks:
             all_chunks.append((pno, item))
     assert any("አንቀፅ 1" in c and "የውሉ ዓላማ" in c for p, c in all_chunks if p == 1)
     assert any("አንቀፅ 3" in c and "3.12" in c for p, c in all_chunks if p == 2)

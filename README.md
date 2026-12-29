@@ -27,6 +27,12 @@ Open http://localhost:8088. The first run creates `.env`, which holds your sign-
 People in the same *workspace* share documents. Chats are private to each person. Only the person who
 added a document, or an admin, can delete it.
 
+## Files you can add
+
+PDF (also scanned), Word `.docx` and old Word `.doc`, up to 25 MB each. You can add several at once, in any
+mix. Every chat searches all documents of the workspace, or only the one you select. Password-protected
+files are refused. Page numbers of `.doc` files are estimates, because that format does not store them.
+
 ## How it fits together
 
 ```text

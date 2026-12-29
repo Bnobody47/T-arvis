@@ -51,7 +51,7 @@ services:
   # Runs once per start: updates the schema and creates the first admin.
   migrate:
     <<: *backend
-    build: { context: backend, args: { WITH_LIBREOFFICE: "${WITH_LIBREOFFICE:-0}" } }
+    build: { context: backend, args: { WITH_LIBREOFFICE: "${WITH_LIBREOFFICE:-1}" } }
     restart: "no"
     command: ["python", "-m", "tarvis.cli", "migrate"]
     environment:
