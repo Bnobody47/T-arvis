@@ -252,6 +252,16 @@ def test_units_stay_with_their_number(answer: str, evidence: str, reason: str | 
         ("60", PROBATION, "የሙከራ ጊዜ ከስንት ቀን መብለጥ የለበትም?", "60 የስራ ቀናት [S1]"),
         ("120", LEAVE, "የወሊድ ፈቃድ ስንት ቀን ነው?", "120 ተከታታይ ቀናት [S1]"),
         ("47,500", RENT, "ወርሃዊ ኪራዩ ስንት ብር ነው?", "47,500 ብር [S1]"),
+        ("47,500 Birr", RENT, "ወርሃዊ ኪራዩ ስንት ብር ነው?", "47,500 ብር [S1]"),
+        ("47,500 Birr.", RENT, "What is the monthly rent?", "47,500 Birr. [S1]"),
+        ("ETB 47,500", RENT, "ወርሃዊ ኪራዩ ስንት ብር ነው?", "47,500 ብር [S1]"),
+        ("47,500 dollars", RENT, "ወርሃዊ ኪራዩ ስንት ብር ነው?", "wrong_unit"),
+        ("48,500 Birr", RENT, "ወርሃዊ ኪራዩ ስንት ብር ነው?", "ungrounded_numbers:48500"),
+        ("10 working days", "Pay within 10 working days.", "ክፍያው በስንት ቀን ይፈጸማል?", "10 የስራ ቀናት [S1]"),
+        ("2%", "A penalty of 2 percent is charged.", "ቅጣቱ ስንት ነው?", "2 በመቶ [S1]"),
+        ("1", "The lease is extended by 1 month.", "ውሉ ስንት ጊዜ ይራዘማል?", "1 ወር [S1]"),
+        ("1 ወር", "ውሉ ለ1 ወር ይራዘማል።", "How long is the extension?", "1 month [S1]"),
+        ("120 ተከታታይ ቀናት", LEAVE, "How many days of maternity leave?", "120 consecutive days [S1]"),
         ("120", LEAVE, "How many days of maternity leave?", "120 consecutive days [S1]"),
         ("120", "Users | 120", "How many users are covered?", "120 [S1]"),
         ("60", PROBATION, "የወሊድ ፈቃድ ስንት ቀን ነው?", "off_topic"),
@@ -259,7 +269,7 @@ def test_units_stay_with_their_number(answer: str, evidence: str, reason: str | 
         ("5", "Pay in 5 days. The term is 5 months.", "How long is the term?", "bare_number"),
     ],
 )  # fmt: skip
-def test_a_bare_number_gets_its_unit(answer: str, evidence: str, question: str, expected: str) -> None:
+def test_a_number_alone_gets_its_unit_in_the_right_language(answer: str, evidence: str, question: str, expected: str) -> None:
     raw = json.dumps({"answer": answer, "sources": ["S1"], "status": "answered"})
     language = "am" if question.endswith("ው?") or "ስንት" in question else "en"
     result = validate_structured_response(raw, {"S1": evidence}, response_language=language, query=question)

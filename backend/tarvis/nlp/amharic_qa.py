@@ -220,16 +220,16 @@ def validate_structured_response(
 
     evidence = " ".join(allowed[s] for s in clean_sources)
 
-    # A number alone is right in every language. Give it the unit it has in the source.
-    bare_number = grounding.is_bare_number(answer)
-    if bare_number:
+    # "60" or "47,500 Birr" is right in every language. Write its unit in the language of the answer.
+    only_number = grounding.is_only_number(answer)
+    if only_number:
         completed = grounding.complete_number(answer, evidence, response_language)
         if completed is None:
             return {"valid": False, "reason": "bare_number", "status": raw_status, "answer": "", "sources": []}
         answer = completed
 
     # Language compliance check.
-    if bare_number:
+    if only_number:
         pass
     elif response_language == "am":
         if not re.search(r"[\u1200-\u135A]{2,}", answer):
