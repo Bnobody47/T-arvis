@@ -230,28 +230,52 @@ def _unit_changed(answer: str, source: str) -> bool:
     return False
 
 
-_BARE_NUMBER_RE = re.compile(r"\s*(\d+(?:[.,]\d+)*)\s*[.።]?\s*")
+_AM_SINGULAR = {"ቀናት": "ቀን", "ሳምንታት": "ሳምንት", "ወራት": "ወር", "ዓመታት": "ዓመት", "ሰዓታት": "ሰዓት", "ደቂቃዎች": "ደቂቃ"}
+_ONLY_NUMBER_RE = re.compile(r"(?P<before>[^\d]*)(?P<number>\d+(?:[.,]\d+)*)(?P<after>[^\d]*)")
 
 
-def is_bare_number(answer: str) -> bool:
-    return bool(_BARE_NUMBER_RE.fullmatch(ethiopic_numerals_to_ascii(answer)))
+def _write(number: str, unit: str, kinds: frozenset[str], language: str) -> str:
+    amharic = language == "am"
+    column = 2 if amharic else 1
+    word = _UNITS[unit][column]
+    if number == "1":
+        word = _AM_SINGULAR.get(word, word) if amharic else word.removesuffix("s")
+    return " ".join([number, *(_KINDS[kind][column] for kind in sorted(kinds)), word])
+
+
+def _only_number(answer: str) -> Optional[re.Match[str]]:
+    """Match an answer that is just a number, with or without a unit: "60", "47,500 Birr", "$500"."""
+    text = re.sub(r"\bper cent\b", "percent", _fold(ethiopic_numerals_to_ascii(answer)))
+    match = _ONLY_NUMBER_RE.fullmatch(text.strip(" \n.።"))
+    if not match:
+        return None
+    before, after = match["before"].strip(), re.findall(r"[^\s\-]+", match["after"])
+    if before and not _CURRENCY_BEFORE_RE.fullmatch(before):
+        return None
+    return match if all(_name_in(_UNITS | _KINDS, word) for word in after) else None
+
+
+def is_only_number(answer: str) -> bool:
+    return _only_number(answer) is not None
 
 
 def complete_number(answer: str, source: str, language: str) -> Optional[str]:
-    """Add the source's unit to a bare number. None when the source has several units for it."""
-    match = _BARE_NUMBER_RE.fullmatch(ethiopic_numerals_to_ascii(answer))
+    """Write a number with its unit in the language of the answer.
+
+    A missing unit comes from the source. None when the source has several units for the number.
+    """
+    match = _only_number(answer)
     if not match:
         return answer
-    number = match.group(1)
-    units = {(q.unit, q.kinds) for q in _quantities(source) if q.value == number.replace(",", "") and q.unit}
+    number = match["number"]
+    said = _quantities(match.group())[0]
+    if said.unit:
+        in_language = contains_ethiopic(answer) if language == "am" else not contains_ethiopic(answer)
+        return answer if in_language else _write(number, said.unit, said.kinds, language)
+    units = {(q.unit, q.kinds) for q in _quantities(source) if q.value == said.value and q.unit}
     if not units:
         return number
-    if len(units) > 1:
-        return None
-    unit, kinds = units.pop()
-    column = 2 if language == "am" else 1
-    words = [_KINDS[kind][column] for kind in sorted(kinds)] + [_UNITS[unit][column]]
-    return " ".join([number, *words])
+    return _write(number, *units.pop(), language) if len(units) == 1 else None
 
 
 # --- Names and contacts --------------------------------------------------------------------------
