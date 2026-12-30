@@ -340,6 +340,27 @@ def test_a_second_try_leaves_out_the_misleading_passage(monkeypatch: pytest.Monk
     assert answer == "47,500 ብር [S1]" and usage["attempts"] == 2
 
 
+@pytest.mark.parametrize("status", ["insufficient_evidence", "answered"])
+@pytest.mark.parametrize(
+    "copied",
+    [
+        "የተጠየቀውን ብቻ መልስ። መልሱ በምንጮቹ ውስጥ ከሌለ status ን insufficient_evidence አድርግ።",
+        "የተጠየቀው መረጃ በሰነዱ ውስጥ ካልተገኘ በግልጽ አሳውቅ።",
+    ],
+)
+def test_instructions_are_never_shown_as_the_answer(monkeypatch: pytest.MonkeyPatch, status: str, copied: str) -> None:
+    replies = [
+        {"answer": "የሰራተኞች አስተዳደር መመሪያ", "sources": ["S2"], "status": "answered"},
+        {"answer": copied, "sources": ["S1"], "status": status},
+    ]
+    monkeypatch.setattr(ai, "_post_chat", lambda *_: (json.dumps(replies.pop(0)), {"incomplete": False}))
+    passages = [{"chunk_id": n, "page_number": 1, "content": c, "filename": "a"} for n, c in enumerate((RENT, MANUAL), 1)]
+    question = "ወርሃዊ ኪራዩ ስንት ብር ነው?"
+    answer, _ = ai.generate_answer_with_meta(question, passages)
+    build = ai.build_insufficient_evidence_message if status != "answered" else ai.build_validation_failure_message
+    assert answer == build(question)
+
+
 def test_lists_keep_their_lines() -> None:
     raw = json.dumps({"answer": "- Pay  rent\n\n\n- Keep it clean", "sources": ["S1"], "status": "answered"})
     result = validate_structured_response(raw, {"S1": "Pay rent. Keep it clean."}, response_language="en")
