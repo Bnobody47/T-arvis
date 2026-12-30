@@ -1,8 +1,9 @@
 """Does an answer say the same as its source? Rule-based checks for the most harmful mistakes.
 
 They compare an answer sentence with the source sentences that share its words, and look for a flipped
-"not", swapped parties, and numbers, names or contacts that are not in the source. They are careful
-rather than complete: a paraphrase that shares few words with the source is not judged.
+"not", swapped parties, changed units ("working days" for "consecutive days"), replies about something
+else, and numbers, names or contacts that are not in the source. They are careful rather than complete:
+a paraphrase that shares few words with the source is not judged.
 """
 
 from __future__ import annotations
@@ -18,7 +19,10 @@ from tarvis.nlp.amharic_nlp import (
     contains_ethiopic,
     detect_roles,
     ethiopic_numerals_to_ascii,
+    expand_general_concepts,
+    has_negation,
     normalize_ethiopic_orthography,
+    tokenize_searchable,
 )
 
 # Share of the answer's words a source sentence must have before the two are compared.
@@ -83,12 +87,18 @@ def _number_word(token: str) -> tuple[Optional[int], Optional[int]]:
     return None, None
 
 
+def _fold(text: str) -> str:
+    """Lower case with one spelling per sound; punctuation stays."""
+    return normalize_ethiopic_orthography(text, fold_punctuation=False).lower().replace("ኣ", "አ")
+
+
 def _spelled_numbers(text: str) -> list[tuple[int, str]]:
-    """Numbers written as words, each with the word that follows it."""
-    tokens = re.findall(r"[a-z]+|[\u1200-\u135a]+|\d+", normalize_ethiopic_orthography(text).lower())
+    """Numbers written as words, each with the text that follows it."""
+    folded = _fold(text)
     found: list[tuple[int, str]] = []
     total, current, last = 0, 0, None
-    for token in [*tokens, ""]:
+    tokens = [(m.group(), m.start()) for m in re.finditer(r"[a-z]+|[\u1200-\u135a]+|\d+", folded)]
+    for token, start in [*tokens, ("", len(folded))]:
         value, scale = _number_word(token)
         inside = last is not None
         if value is not None and (not inside or last == "scale" or (last == "tens" and value < 10)):
@@ -104,7 +114,7 @@ def _spelled_numbers(text: str) -> list[tuple[int, str]]:
             continue
         else:
             if inside:
-                found.append((total + current, token))
+                found.append((total + current, folded[start:]))
             total, current, last = 0, 0, None
             if value is not None:  # "five six": a new number starts here
                 current, last = value, "tens" if value >= 10 and value % 10 == 0 else "unit"
@@ -120,6 +130,128 @@ def unknown_numbers(answer: str, source: str) -> set[str]:
     # Words like "both" and "two parties" are normal language; "six days" is a claim.
     claimed = {str(n) for n, following in _spelled_numbers(answer) if n > 1 and _UNIT_RE.match(following)}
     return (_digits(answer) | claimed) - known
+
+
+# --- Units: what a number counts -----------------------------------------------------------------
+
+# unit: (pattern, English, Amharic)
+_UNITS = {
+    "day": (r"days?|(?:ቀን|ቀናት|ቀኖች)[ምናንው]?", "days", "ቀናት"),
+    "week": (r"weeks?|ሳምንታ?ት[ምናን]?", "weeks", "ሳምንታት"),
+    "month": (r"months?|(?:ወር|ወራት)[ምናን]?", "months", "ወራት"),
+    "year": (r"years?|አመታ?ት[ምናን]?", "years", "ዓመታት"),
+    "hour": (r"hours?|ሰአታ?ት[ምናን]?", "hours", "ሰዓታት"),
+    "minute": (r"minutes?|ደቂቃ(?:ዎች)?[ምናን]?", "minutes", "ደቂቃዎች"),
+    "percent": (r"percent|%|(?:በመቶ|ፐርሰንት)[ምናን]?", "percent", "በመቶ"),
+    "birr": (r"birr|etb|ብር[ምናን]?", "Birr", "ብር"),
+    "dollar": (r"dollars?|usd|\$|ዶላር[ምናን]?", "dollars", "ዶላር"),
+    "euro": (r"euros?|eur|€|ዩሮ[ምናን]?", "euros", "ዩሮ"),
+}
+_KINDS = {
+    "working": (r"working|business|የ?ስራ", "working", "የስራ"),
+    "consecutive": (r"consecutive|calendar|successive|consecutively|በ?ተከታታይ|የ?ካላንደር", "consecutive", "ተከታታይ"),
+}
+# Words that may stand between a number and its unit.
+_FILLER_WORDS = frozenset("full paid additional extra more further whole us ሙሉ ተጨማሪ".split())
+_UNIT_TOKEN_RE = re.compile(r"[\s\-]*([a-z]+|[\u1200-\u135a]+|[%$€])")
+_CURRENCY_BEFORE_RE = re.compile(r"(birr|etb|usd|eur|ብር|ዶላር|[$€])\.?\s*$")
+_AM_DATE_BEFORE_RE = re.compile(
+    r"(?:መስከረም|ጥቅምት|ህዳር|ታህሳስ|ታህሣሥ|ጥር|የካቲት|መጋቢት|ሚያዝያ|ግንቦት|ሰኔ|ሀምሌ|ነሀሴ|ጳጉሜን?)\s*$"
+)
+
+
+def _name_in(table: dict[str, tuple[str, str, str]], word: str) -> Optional[str]:
+    return next((name for name, (pattern, *_) in table.items() if re.fullmatch(pattern, word)), None)
+
+
+@dataclass(frozen=True)
+class _Quantity:
+    value: str
+    unit: Optional[str] = None
+    kinds: frozenset[str] = frozenset()
+
+
+def _unit_after(text: str) -> tuple[Optional[str], frozenset[str]]:
+    """The unit at the start of the text, and which days are counted: "(five) working days"."""
+    text = re.sub(r"^\s*\([^)\n]*\)", "", text.lstrip(" \t)"))
+    text = re.sub(r"^\s*per cent\b", " percent", text)
+    unit, kinds, position = None, set(), 0
+    for _ in range(5):
+        match = _UNIT_TOKEN_RE.match(text, position)
+        if not match or "\n" in match.group():
+            break
+        word, position = match.group(1), match.end()
+        kind = _name_in(_KINDS, word)
+        if kind:
+            kinds.add(kind)
+        elif unit:
+            break
+        elif found := _name_in(_UNITS, word):
+            unit = found
+        elif word not in _FILLER_WORDS:
+            break
+    return unit, frozenset(kinds) if unit == "day" else frozenset()
+
+
+def _quantities(text: str) -> list[_Quantity]:
+    folded = _fold(text)
+    found = [_Quantity(str(n), *_unit_after(rest)) for n, rest in _spelled_numbers(text)]
+    for match in _DIGITS_RE.finditer(folded):
+        unit, kinds = _unit_after(folded[match.end() :])
+        before = folded[: match.start()]
+        if unit == "day" and _AM_DATE_BEFORE_RE.search(before):
+            unit = None  # "መጋቢት 1 ቀን" is a date.
+        if unit is None and (currency := _CURRENCY_BEFORE_RE.search(before)):
+            unit = _name_in(_UNITS, currency.group(1))
+        found.append(_Quantity(match.group().replace(",", ""), unit, kinds))
+    return found
+
+
+def _unit_changed(answer: str, source: str) -> bool:
+    """The answer gives a number of the source another unit, or other days."""
+    in_source = _quantities(source)
+    for said in _quantities(answer):
+        if not said.unit:
+            continue
+        same_number = [q for q in in_source if q.value == said.value]
+        with_unit = [q for q in same_number if q.unit]
+        if not with_unit:
+            # A table can have the unit in its heading, far from the number.
+            words = set(re.findall(r"[a-z]+|[\u1200-\u135a]+", _fold(source)))
+            if same_number and any(not any(_name_in(_KINDS, w) == kind for w in words) for kind in said.kinds):
+                return True
+            continue
+        same_unit = [q for q in with_unit if q.unit == said.unit]
+        if not any(said.kinds <= q.kinds for q in same_unit):
+            return True
+        # "10 days" is a shorter time than "10 working days".
+        if "working" not in said.kinds and all("working" in q.kinds for q in same_unit):
+            return True
+    return False
+
+
+_BARE_NUMBER_RE = re.compile(r"\s*(\d+(?:[.,]\d+)*)\s*[.።]?\s*")
+
+
+def is_bare_number(answer: str) -> bool:
+    return bool(_BARE_NUMBER_RE.fullmatch(ethiopic_numerals_to_ascii(answer)))
+
+
+def complete_number(answer: str, source: str, language: str) -> Optional[str]:
+    """Add the source's unit to a bare number. None when the source has several units for it."""
+    match = _BARE_NUMBER_RE.fullmatch(ethiopic_numerals_to_ascii(answer))
+    if not match:
+        return answer
+    number = match.group(1)
+    units = {(q.unit, q.kinds) for q in _quantities(source) if q.value == number.replace(",", "") and q.unit}
+    if not units:
+        return number
+    if len(units) > 1:
+        return None
+    unit, kinds = units.pop()
+    column = 2 if language == "am" else 1
+    words = [_KINDS[kind][column] for kind in sorted(kinds)] + [_UNITS[unit][column]]
+    return " ".join([number, *words])
 
 
 # --- Names and contacts --------------------------------------------------------------------------
@@ -331,12 +463,69 @@ def _only_other_party_in_source(answer: str, source: str, question: str) -> bool
     )
 
 
+# --- Is it about the question at all? ------------------------------------------------------------
+
+_ASKS_NUMBER_RE = re.compile(r"\bhow (?:much|many)\b|ስንት")
+_ASKS_WHICH_RE = re.compile(r"\bor\b|ወይስ|ወይም")
+_BOTH_OR_NONE_RE = re.compile(r"\b(?:both|neither|each|either|nobody|none|free|unlimited)\b|ሁለቱ|እያንዳንዱ|ማንም|ነጻ")
+
+# Different names for the document itself.
+_THIS_DOCUMENT_RE = re.compile(r"(?:contract|agreement|lease|deal)s?$|[የበለከ]?(?:ውል|ውሉ|ስምምነት)")
+
+
+def _topic_words(text: str) -> set[str]:
+    topic = set()
+    for word in tokenize_searchable(text):
+        if word[0].isdigit() or word in _HELPER_WORDS or _name_in(_UNITS | _KINDS, _fold(word)):
+            continue
+        if _THIS_DOCUMENT_RE.match(word):
+            topic.add("document")
+        else:
+            topic.add(_amharic_key(word)[0] if contains_ethiopic(word) else word[:5])
+    return topic
+
+
+def _share_topic(question: str, text: str) -> bool:
+    asked = _topic_words(question)
+    related = " ".join(expand_general_concepts(question, max_terms=60))
+    return not asked or bool((asked | _topic_words(related)) & _topic_words(text))
+
+
+def _off_topic(answer: str, source: str, question: str) -> bool:
+    """The answer lacks what was asked for, and neither it nor its source mentions the subject.
+
+    Different words for the same thing are common, so missing words alone are not a reason.
+    """
+    same_script = contains_ethiopic(question) == contains_ethiopic(source)
+    if _share_topic(question, answer) or same_script and _share_topic(question, source):
+        return False
+    asked, said = _fold(question), _fold(answer)
+    if not _topic_words(answer):
+        return same_script and bool(_digits(answer))  # Only a number, from a passage about something else.
+    if has_negation(answer) or _BOTH_OR_NONE_RE.search(said):
+        return False
+    if _ASKS_NUMBER_RE.search(asked) and not _quantities(answer):
+        return True
+    given = detect_roles(answer)
+    if _ASKS_WHICH_RE.search(asked) and any(
+        len(sides) == 2 and pair not in given for pair, sides in detect_roles(question).items()
+    ):
+        return True
+    # A heading copied from the source.
+    lines = {_fold(line).strip() for line in source.splitlines()}
+    return same_script and said.strip() in lines and not _SENTENCE_END_RE.search(answer)
+
+
 def find_problem(answer: str, source: str, question: str = "") -> Optional[str]:
     """A reason to reject the answer, or None."""
     context = f"{source}\n{question}"
     numbers = unknown_numbers(answer, context)
     if numbers:
         return f"ungrounded_numbers:{','.join(sorted(numbers))}"
+    if _unit_changed(answer, source):
+        return "wrong_unit"
+    if question and _off_topic(answer, source, question):
+        return "off_topic"
     if unknown_contacts(answer, context):
         return "ungrounded_contact"
     if unknown_names(answer, context):

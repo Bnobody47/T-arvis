@@ -525,6 +525,8 @@ def generate_answer_with_meta(
             "status": "retrieval_failed",
         }
 
+    if not all(p.get("source_id") for p in passages):
+        passages = attach_source_ids(passages)
     supplied: dict[str, str] = {}
     endpoint, body, response_language, history_questions = _build_chat_request(
         query,
@@ -569,6 +571,9 @@ def generate_answer_with_meta(
         last_reason = str(check.get("reason") or "validation_failed")
         logger.info("rag_validation_failed attempt=%d reason=%s", attempt + 1, last_reason)
         if attempt == 0:
+            if last_reason == "off_topic":
+                # Without the passages that misled the model, the right one is easier to find.
+                passages = [p for p in passages if p.get("source_id") not in check["sources"]] or passages
             # Build one clean retry WITHOUT conversation history and WITH targeted corrective hint.
             supplied = {}
             endpoint, body, response_language, history_questions = _build_chat_request(

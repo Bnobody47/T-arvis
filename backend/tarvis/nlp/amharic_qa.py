@@ -10,7 +10,8 @@ IMPORTANT:
   4. No leaked internal reasoning, thinking tags, raw JSON, or prompt instructions
   5. No echoed current question or previous user question (normalized similarity)
   6. Valid cited source IDs existing in supplied evidence
-  7. Agreement with the cited sources: numbers, names, contacts, parties and negation (grounding.py)
+  7. Agreement with the cited sources: numbers, units, names, contacts, parties, negation and
+     subject (grounding.py)
 """
 
 from __future__ import annotations
@@ -219,8 +220,18 @@ def validate_structured_response(
 
     evidence = " ".join(allowed[s] for s in clean_sources)
 
+    # A number alone is right in every language. Give it the unit it has in the source.
+    bare_number = grounding.is_bare_number(answer)
+    if bare_number:
+        completed = grounding.complete_number(answer, evidence, response_language)
+        if completed is None:
+            return {"valid": False, "reason": "bare_number", "status": raw_status, "answer": "", "sources": []}
+        answer = completed
+
     # Language compliance check.
-    if response_language == "am":
+    if bare_number:
+        pass
+    elif response_language == "am":
         if not re.search(r"[\u1200-\u135A]{2,}", answer):
             return {"valid": False, "reason": "wrong_language_expected_am", "status": raw_status, "answer": "", "sources": []}
         # Allow source-backed Latin identifiers/emails/names, disallow English prose commentary.
@@ -238,7 +249,8 @@ def validate_structured_response(
 
     problem = grounding.find_problem(answer, evidence, query)
     if problem:
-        return {"valid": False, "reason": problem, "status": raw_status, "answer": "", "sources": []}
+        # The sources tell the caller which passages misled the model.
+        return {"valid": False, "reason": problem, "status": raw_status, "answer": "", "sources": clean_sources}
 
     # Reject bare article/section headings returned instead of an actual answer.
     if (
@@ -296,6 +308,9 @@ def corrective_instruction(reason: str, response_language: str = "am") -> str:
             "role_reversal": "የተለያዩ ወገኖችን ሚና እና ግዴታ በሰነዱ መሠረት በትክክል ጠብቅ።",
             "negation_mismatch": "ሰነዱ የሚፈቅደውን እና የሚከለክለውን በትክክል ጠብቅ፤ አሉታዊውን ወደ አዎንታዊ አትቀይር።",
             "ungrounded_numbers": "በምንጮቹ ውስጥ ያሉትን ቁጥሮች ብቻ ተጠቀም።",
+            "wrong_unit": "ከቁጥሩ ጋር ያለውን መለኪያ ከምንጩ በትክክል ገልብጥ (ለምሳሌ የስራ ቀናት፣ ተከታታይ ቀናት፣ ወራት፣ ብር)።",
+            "bare_number": "ቁጥሩን ከነመለኪያው ጻፍ (ለምሳሌ ቀናት፣ ወራት፣ ብር)።",
+            "off_topic": "የተጠየቀውን ብቻ መልስ። መልሱ በምንጮቹ ውስጥ ከሌለ status ን insufficient_evidence አድርግ።",
             "ungrounded_name": "በምንጮቹ ውስጥ ያሉትን ስሞች ብቻ ተጠቀም።",
             "ungrounded_contact": "አድራሻዎችን ከምንጮቹ ላይ በትክክል ገልብጥ።",
             "missing_sources": "በ sources ውስጥ መልሱን የሚደግፉትን የምንጭ መለያዎች (ለምሳሌ S1) አስገባ።",
@@ -311,6 +326,9 @@ def corrective_instruction(reason: str, response_language: str = "am") -> str:
         "role_reversal": "Preserve each party's exact role and responsibility from the evidence.",
         "negation_mismatch": "Keep every 'not' and every prohibition exactly as in the evidence.",
         "ungrounded_numbers": "Use only numbers that appear in the evidence.",
+        "wrong_unit": "Copy the unit of each number exactly from the evidence (e.g. working days, consecutive days, months, Birr).",
+        "bare_number": "Write the number together with its unit (e.g. days, months, Birr).",
+        "off_topic": "Answer only what was asked. If the evidence does not contain it, set status to insufficient_evidence.",
         "ungrounded_name": "Use only names that appear in the evidence.",
         "ungrounded_contact": "Copy email and web addresses exactly from the evidence.",
         "missing_sources": "Include supporting source IDs (e.g. S1) inside sources.",
