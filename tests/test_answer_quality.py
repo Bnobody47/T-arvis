@@ -207,6 +207,160 @@ def test_amharic_answers(answer: str, evidence: str, reason: str | None) -> None
     assert verdict(answer, evidence, language="am") == reason
 
 
+LEAVE = "አንቀጽ 2 የወሊድ ፈቃድ\n\nነፍሰ ጡር ሰራተኛ 120 ተከታታይ ቀናት የወሊድ ፈቃድ ከሙሉ ደመወዝ ጋር ታገኛለች።"
+PROBATION = "አንቀጽ 3 የሙከራ ጊዜ\n\nየሙከራ ጊዜ ከ60 የስራ ቀናት መብለጥ የለበትም።\n\nየስራ መደብ | አበል\nጥበቃ | 1,150 ብር"
+MANUAL = "የሰራተኞች አስተዳደር መመሪያ\n\nአንቀጽ 1 የዓመት ፈቃድ\n\nማንኛውም ቋሚ ሰራተኛ በዓመት 16 የስራ ቀናት የዓመት ፈቃድ ያገኛል።"
+RENT = "Article 2 Payment\n\nThe lessee shall pay a monthly rent of 47,500 Birr no later than the fifth day of each month."
+
+
+@pytest.mark.parametrize(
+    ("answer", "evidence", "reason"),
+    [
+        ("120 የስራ ቀናት", LEAVE, "wrong_unit"),
+        ("120 ተከታታይ ቀናት", LEAVE, None),
+        ("120 ቀናት በተከታታይ", LEAVE, None),
+        ("120 ቀናት", LEAVE, None),
+        ("120 ወራት", LEAVE, "wrong_unit"),
+        ("ከ60 ቀናት መብለጥ የለበትም።", PROBATION, "wrong_unit"),
+        ("ከስልሳ የሥራ ቀናት መብለጥ የለበትም።", PROBATION, None),
+        ("ወርሃዊ ኪራዩ 47,500 ብር ነው።", RENT, None),
+        ("ወርሃዊ ኪራዩ 47,500 ዶላር ነው።", RENT, "wrong_unit"),
+        ("ውሉ ከመጋቢት 1 ቀን ይጀምራል።", "The lease starts on 1 March and is extended by 1 month.", None),
+        ("በ4 ሰዓት ውስጥ", "Technicians arrive within 4 hours.", None),
+        ("Within 10 working days.", "Within 10 days.", "wrong_unit"),
+        ("Within 10 days.", "Within ten (10) working days.", "wrong_unit"),
+        ("Within ten business days.", "Within 10 (ten) working days.", None),
+        ("Within 10 working days.", "Article 10\nPay within 10 working days or 10 months.", None),
+        ("16 working days", "Leave | Working days\nAnnual | 16", None),
+        ("16 working days", "Leave | Days\nAnnual | 16", "wrong_unit"),
+        ("18 days", "The lease runs for 18 months.", "wrong_unit"),
+        ("A 24-hour repair time applies.", "Repairs take 24 hours.", None),
+        ("The fee is $500.", "The fee is USD 500.", None),
+        ("The fee is ETB 500.", "The fee is USD 500.", "wrong_unit"),
+        ("A penalty of 2% applies.", "A penalty of 2 per cent is charged.", None),
+        ("5 employees get 30 days.", "30 days for each of the 5 employees.", None),
+    ],
+)  # fmt: skip
+def test_units_stay_with_their_number(answer: str, evidence: str, reason: str | None) -> None:
+    language = "am" if any(c > "ሀ" for c in answer) else "en"
+    assert verdict(answer, evidence, language=language) == reason
+
+
+@pytest.mark.parametrize(
+    ("answer", "evidence", "question", "expected"),
+    [
+        ("60", PROBATION, "የሙከራ ጊዜ ከስንት ቀን መብለጥ የለበትም?", "60 የስራ ቀናት [S1]"),
+        ("120", LEAVE, "የወሊድ ፈቃድ ስንት ቀን ነው?", "120 ተከታታይ ቀናት [S1]"),
+        ("47,500", RENT, "ወርሃዊ ኪራዩ ስንት ብር ነው?", "47,500 ብር [S1]"),
+        ("120", LEAVE, "How many days of maternity leave?", "120 consecutive days [S1]"),
+        ("120", "Users | 120", "How many users are covered?", "120 [S1]"),
+        ("60", PROBATION, "የወሊድ ፈቃድ ስንት ቀን ነው?", "off_topic"),
+        ("61", PROBATION, "የሙከራ ጊዜ ስንት ቀን ነው?", "ungrounded_numbers:61"),
+        ("5", "Pay in 5 days. The term is 5 months.", "How long is the term?", "bare_number"),
+    ],
+)  # fmt: skip
+def test_a_bare_number_gets_its_unit(answer: str, evidence: str, question: str, expected: str) -> None:
+    raw = json.dumps({"answer": answer, "sources": ["S1"], "status": "answered"})
+    language = "am" if question.endswith("ው?") or "ስንት" in question else "en"
+    result = validate_structured_response(raw, {"S1": evidence}, response_language=language, query=question)
+    assert (result["answer"] or result["reason"]) == expected
+
+
+@pytest.mark.parametrize(
+    ("answer", "evidence", "question", "reason"),
+    [
+        ("የተሰጠው መስፈር ሁኔታ የአምባሳይ ሰራተኞች የሰራተኞች አስተዳደር መመሪያ ዓላማ ብቻ።", MANUAL, "ወርሃዊ ኪራዩ ስንት ብር ነው?", "off_topic"),
+        ("የሰራተኞች አስተዳደር መመሪያ", MANUAL, "የጎማ ወጪ የሚሸፍነው አከራዩ ነው ወይስ ተከራዩ?", "off_topic"),
+        ("Staff Manual", "Staff Manual\n\nLeave is 16 days.", "Who insures the vehicles?", "off_topic"),
+        ("ተከራዩ", "The lessee pays for tyres and fuel.", "የጎማ ወጪ የሚሸፍነው አከራዩ ነው ወይስ ተከራዩ?", None),
+        ("ሁለቱም ወገኖች", "Both parties pay for tyres.", "የጎማ ወጪ የሚሸፍነው አከራዩ ነው ወይስ ተከራዩ?", None),
+        ("By negotiation, then arbitration.", "Disputes are settled by negotiation, then arbitration.", "How are disagreements resolved?", None),
+        ("As agreed by the parties.", "The penalty is agreed by the parties.", "How much is the penalty?", None),
+        ("Abay Transport", "Parties\nAbay Transport\nSelam Trading", "Who are the parties?", None),
+    ],
+)  # fmt: skip
+def test_replies_about_something_else_are_rejected(
+    answer: str, evidence: str, question: str, reason: str | None
+) -> None:
+    language = "am" if any(c > "ሀ" for c in question) else "en"
+    assert verdict(answer, evidence, question, language) == reason
+
+
+# The same facts in both languages: (English passage, Amharic passage, questions, right answers).
+CONTRACT_FACTS = [
+    ("If payment is late, a penalty of 2 percent of the unpaid amount is charged for every week of delay.",
+     "ክፍያ ከዘገየ ለእያንዳንዱ የዘገየ ሳምንት ካልተከፈለው መጠን 2 በመቶ ቅጣት ይከፈላል።",
+     "What happens if we pay late?", "ክፍያ ብናዘገይ ምን ይሆናል?", "A penalty of 2 percent per week.", "2 በመቶ ቅጣት"),
+    ("Either party may terminate this contract by giving 60 days written notice.",
+     "ማንኛውም ወገን የ60 ቀናት የጽሑፍ ማስጠንቀቂያ በመስጠት ውሉን ማቋረጥ ይችላል።",
+     "How can we cancel the agreement?", "ውሉን እንዴት ማፍረስ እንችላለን?", "By 60 days written notice.", "የ60 ቀናት ማስጠንቀቂያ በመስጠት"),
+    ("The lessor is responsible for repairing breakdowns of the printers at its own cost.",
+     "አከራዩ የማተሚያ ማሽኖቹ ሲበላሹ በራሱ ወጪ የመጠገን ኃላፊነት አለበት።",
+     "Who fixes the printers when they break?", "ፕሪንተሮቹ ቢበላሹ ማን ይጠግናል?", "The lessor.", "አከራዩ"),
+    ("This agreement takes effect on 1 March 2026 and remains valid for 18 months.",
+     "ይህ ስምምነት ከመጋቢት 1 ቀን ጀምሮ ለ18 ወራት የጸና ይሆናል።",
+     "How long does the contract last?", "ውሉ ለምን ያህል ጊዜ ይቆያል?", "18 months", "18 ወራት"),
+    ("Both parties shall keep all technical and business information secret for three years.",
+     "ሁለቱም ወገኖች ማንኛውንም የቴክኒክና የንግድ መረጃ ለሦስት ዓመታት በሚስጥር ይጠብቃሉ።",
+     "For how long must information stay confidential?", "መረጃውን ለስንት ዓመት ሚስጥር ማድረግ አለብን?", "Three years", "ሦስት ዓመታት"),
+    ("Technicians must arrive on site within 4 hours after a fault is reported.",
+     "ብልሽት ከተገለጸ በኋላ ቴክኒሻኖች በ4 ሰዓት ውስጥ በቦታው መድረስ አለባቸው።",
+     "How quickly will support come after we report a problem?", "ችግር ካሳወቅን በኋላ ባለሙያ በምን ያህል ጊዜ ይመጣል?",
+     "Within 4 hours", "በ4 ሰዓት ውስጥ"),
+    ("The software license covers 120 users; additional users cost 1,800 Birr each per year.",
+     "የሶፍትዌር ፈቃዱ ለ120 ተጠቃሚዎች ነው፤ ለእያንዳንዱ ተጨማሪ ተጠቃሚ በዓመት 1,800 ብር ይከፈላል።",
+     "How many people can use the software?", "ሶፍትዌሩን ስንት ሰው መጠቀም ይችላል?", "120 users", "120 ተጠቃሚዎች"),
+    ("The deposit of 90,000 Birr is returned within 30 days after the equipment is handed back undamaged.",
+     "የ90,000 ብር ማስያዣ ዕቃው ያለ ጉዳት ከተመለሰ በኋላ በ30 ቀናት ውስጥ ይመለሳል።",
+     "When do we get our security money back?", "ያስያዝነው ገንዘብ መቼ ይመለስልናል?", "Within 30 days", "በ30 ቀናት ውስጥ"),
+]  # fmt: skip
+
+
+@pytest.mark.parametrize("fact", CONTRACT_FACTS, ids=lambda fact: fact[2])
+def test_right_answers_pass_in_and_across_languages(fact: tuple[str, ...]) -> None:
+    english, amharic, question_en, question_am, answer_en, answer_am = fact
+    for evidence in (english, amharic):
+        assert verdict(answer_en, evidence, question_en) is None
+        assert verdict(answer_am, evidence, question_am, "am") is None
+
+
+def test_a_second_try_leaves_out_the_misleading_passage(monkeypatch: pytest.MonkeyPatch) -> None:
+    offered: list[list[str]] = []
+
+    def fake_chat(_endpoint, body):
+        offered.append(body["format"]["properties"]["sources"]["items"]["enum"])
+        first = {"answer": "የሰራተኞች አስተዳደር መመሪያ", "sources": ["S2"], "status": "answered"}
+        second = {"answer": "47,500", "sources": ["S1"], "status": "answered"}
+        return json.dumps(first if len(offered) == 1 else second), {"incomplete": False}
+
+    monkeypatch.setattr(ai, "_post_chat", fake_chat)
+    passages = [{"chunk_id": n, "page_number": 1, "content": c, "filename": "a"} for n, c in enumerate((RENT, MANUAL), 1)]
+    answer, usage = ai.generate_answer_with_meta("ወርሃዊ ኪራዩ ስንት ብር ነው?", passages)
+    assert offered == [["S1", "S2"], ["S1"]]
+    assert answer == "47,500 ብር [S1]" and usage["attempts"] == 2
+
+
+@pytest.mark.parametrize("status", ["insufficient_evidence", "answered"])
+@pytest.mark.parametrize(
+    "copied",
+    [
+        "የተጠየቀውን ብቻ መልስ። መልሱ በምንጮቹ ውስጥ ከሌለ status ን insufficient_evidence አድርግ።",
+        "የተጠየቀው መረጃ በሰነዱ ውስጥ ካልተገኘ በግልጽ አሳውቅ።",
+    ],
+)
+def test_instructions_are_never_shown_as_the_answer(monkeypatch: pytest.MonkeyPatch, status: str, copied: str) -> None:
+    replies = [
+        {"answer": "የሰራተኞች አስተዳደር መመሪያ", "sources": ["S2"], "status": "answered"},
+        {"answer": copied, "sources": ["S1"], "status": status},
+    ]
+    monkeypatch.setattr(ai, "_post_chat", lambda *_: (json.dumps(replies.pop(0)), {"incomplete": False}))
+    passages = [{"chunk_id": n, "page_number": 1, "content": c, "filename": "a"} for n, c in enumerate((RENT, MANUAL), 1)]
+    question = "ወርሃዊ ኪራዩ ስንት ብር ነው?"
+    answer, _ = ai.generate_answer_with_meta(question, passages)
+    build = ai.build_insufficient_evidence_message if status != "answered" else ai.build_validation_failure_message
+    assert answer == build(question)
+
+
 def test_lists_keep_their_lines() -> None:
     raw = json.dumps({"answer": "- Pay  rent\n\n\n- Keep it clean", "sources": ["S1"], "status": "answered"})
     result = validate_structured_response(raw, {"S1": "Pay rent. Keep it clean."}, response_language="en")

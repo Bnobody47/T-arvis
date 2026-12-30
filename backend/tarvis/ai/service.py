@@ -20,7 +20,7 @@ from typing import Any, Optional
 
 from tarvis.ai import http
 from tarvis.nlp import amharic_qa
-from tarvis.nlp.amharic_nlp import contains_ethiopic, has_blank_field_indicator
+from tarvis.nlp.amharic_nlp import contains_ethiopic, has_blank_field_indicator, normalize_for_comparison
 from tarvis.core import config
 from tarvis.nlp import fact_extractor
 from tarvis.nlp.query_engine import (
@@ -507,6 +507,13 @@ def build_unavailable_message(query: str) -> str:
     return f"Ollama is currently unavailable at {config.OLLAMA_BASE_URL}. Please ensure Ollama is running."
 
 
+def _repeats_instructions(answer: str, instructions: str) -> bool:
+    """Small models sometimes return a sentence of their instructions as the answer."""
+    known = normalize_for_comparison(instructions)
+    sentences = (normalize_for_comparison(s) for s in re.split(r"[።\n]|\.\s|\[S\d+\]", answer))
+    return any(len(s) >= 15 and s in known for s in sentences)
+
+
 def generate_answer_with_meta(
     query: str,
     passages: list[dict[str, Any]],
@@ -525,6 +532,8 @@ def generate_answer_with_meta(
             "status": "retrieval_failed",
         }
 
+    if not all(p.get("source_id") for p in passages):
+        passages = attach_source_ids(passages)
     supplied: dict[str, str] = {}
     endpoint, body, response_language, history_questions = _build_chat_request(
         query,
@@ -541,6 +550,7 @@ def generate_answer_with_meta(
 
     usage: dict[str, Any] = {}
     last_reason = "unknown"
+    hint = ""
     for attempt in range(2):
         raw, usage = _post_chat(endpoint, body)
         if usage.get("incomplete"):
@@ -554,6 +564,12 @@ def generate_answer_with_meta(
                 query=query,
                 history_questions=history_questions,
             )
+
+        if check["valid"] and _repeats_instructions(check["answer"], f"{SYSTEM_PROMPT_BILINGUAL}\n{hint}"):
+            if check["status"] == "insufficient_evidence":
+                check["answer"] = ""  # The standard message is shown instead.
+            else:
+                check = {"valid": False, "reason": "reasoning_or_prompt_leak"}
 
         if check["valid"]:
             status = check["status"]
@@ -569,6 +585,10 @@ def generate_answer_with_meta(
         last_reason = str(check.get("reason") or "validation_failed")
         logger.info("rag_validation_failed attempt=%d reason=%s", attempt + 1, last_reason)
         if attempt == 0:
+            if last_reason == "off_topic":
+                # Without the passages that misled the model, the right one is easier to find.
+                passages = [p for p in passages if p.get("source_id") not in check["sources"]] or passages
+            hint = amharic_qa.corrective_instruction(last_reason, response_language)
             # Build one clean retry WITHOUT conversation history and WITH targeted corrective hint.
             supplied = {}
             endpoint, body, response_language, history_questions = _build_chat_request(
@@ -577,7 +597,7 @@ def generate_answer_with_meta(
                 history=None,
                 supplied=supplied,
                 dependency_info={"dependency": "independent", "use_history": False, "retrieval_query": query, "relevant_history": []},
-                extra_instruction=amharic_qa.corrective_instruction(last_reason, response_language),
+                extra_instruction=hint,
                 max_passages=max_passages,
             )
 
