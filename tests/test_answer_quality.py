@@ -371,6 +371,16 @@ def test_instructions_are_never_shown_as_the_answer(monkeypatch: pytest.MonkeyPa
     assert answer == build(question)
 
 
+def test_not_found_never_shows_an_unrelated_fact(monkeypatch: pytest.MonkeyPatch) -> None:
+    rent = "The lessee shall pay a monthly rent of 47,500 Birr no later than the fifth day of each month."
+    reply = json.dumps({"answer": rent, "sources": ["S1"], "status": "insufficient_evidence"})
+    monkeypatch.setattr(ai, "_post_chat", lambda *_: (reply, {"incomplete": False}))
+    question = "What is the penalty for late payment of rent?"
+    passages = [{"chunk_id": 1, "page_number": 1, "content": rent, "filename": "a"}]
+    answer, usage = ai.generate_answer_with_meta(question, passages)
+    assert answer == ai.build_insufficient_evidence_message(question) and usage["no_evidence"]
+
+
 def test_lists_keep_their_lines() -> None:
     raw = json.dumps({"answer": "- Pay  rent\n\n\n- Keep it clean", "sources": ["S1"], "status": "answered"})
     result = validate_structured_response(raw, {"S1": "Pay rent. Keep it clean."}, response_language="en")

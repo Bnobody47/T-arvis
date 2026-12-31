@@ -112,7 +112,7 @@ HYBRID_MIN_SEMANTIC_SCORE: float = _parse_positive_float("HYBRID_MIN_SEMANTIC_SC
 EMBEDDING_BATCH_SIZE: int = _parse_positive_int("EMBEDDING_BATCH_SIZE", 16)
 
 OLLAMA_BASE_URL: str = (os.getenv("OLLAMA_BASE_URL") or "http://localhost:11434").strip()
-OLLAMA_MODEL: str = (os.getenv("OLLAMA_MODEL") or "qwen3:4b").strip()
+OLLAMA_MODEL: str = (os.getenv("OLLAMA_MODEL") or "gemma4:e2b").strip()
 OLLAMA_THINK: bool = _parse_bool("OLLAMA_THINK", default=False)
 OLLAMA_TEMPERATURE: float = _parse_float("OLLAMA_TEMPERATURE", 0.1, allow_zero=True)
 OLLAMA_TOP_P: float = _parse_positive_float("OLLAMA_TOP_P", 0.85)
