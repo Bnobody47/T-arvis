@@ -795,6 +795,11 @@ def test_fact_extractor_natural_answers_guards_and_history_filter() -> None:
         assert am_body["options"]["num_predict"] >= 512
         assert am_body["think"] is False
 
+        # Gemma 4 also thinks unless told not to, which makes answers slow.
+        config.OLLAMA_MODEL = "gemma4:e2b"
+        _, gemma_body, _, _ = ai_service._build_chat_request("How long is the lease?", cv_passages)
+        assert gemma_body["think"] is False
+
         # Auto respects the question language regardless of model family.
         config.OLLAMA_MODEL = "gemma2:2b"
         _, small, small_lang, _ = ai_service._build_chat_request("የአከራዩ ግዴታዎች ምንድን ናቸው?", cv_passages)

@@ -37,7 +37,7 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def do_GET(self) -> None:
-        self.reply({"models": [{"name": "qwen3:4b"}, {"name": "bge-m3:latest"}]})
+        self.reply({"models": [{"name": "gemma4:e2b"}, {"name": "bge-m3:latest"}]})
 
     def do_POST(self) -> None:
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))

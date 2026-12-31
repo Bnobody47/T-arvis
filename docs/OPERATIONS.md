@@ -20,7 +20,7 @@ To run it in Docker, set `OLLAMA_BASE_URL=http://ollama:11434` and:
 
 ```bash
 docker compose --profile ollama up -d
-docker compose exec ollama ollama pull qwen3:4b
+docker compose exec ollama ollama pull gemma4:e2b
 docker compose exec ollama ollama pull bge-m3
 ```
 

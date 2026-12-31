@@ -1,7 +1,7 @@
 """Local Ollama RAG generation, context construction, structured validation & embeddings.
 
 Pipeline (when SEARCH_MODE="ai" and ENABLE_LLM_ANSWERS=true):
-  Evidence passages -> token-budgeted structured context -> Qwen3 4B (/api/chat
+  Evidence passages -> token-budgeted structured context -> the local model (/api/chat
   with structured JSON output) -> strict grounding/language/echo/role/number
   validation -> single corrective retry if needed -> final answer + [S#] citations.
 
@@ -411,7 +411,8 @@ def _build_chat_request(
     }
     if use_structured:
         body["format"] = amharic_qa.answer_schema([str(p["source_id"]) for p in context_passages])
-    if "qwen3" in config.OLLAMA_MODEL.lower():
+    # Models without a thinking step reject this option.
+    if any(name in config.OLLAMA_MODEL.lower() for name in ("qwen3", "gemma4")):
         body["think"] = bool(config.OLLAMA_THINK)
     return endpoint, body, response_language, history_questions
 
@@ -522,7 +523,7 @@ def generate_answer_with_meta(
     dependency_info: Optional[dict[str, Any]] = None,
     max_passages: Optional[int] = None,
 ) -> tuple[str, dict[str, Any]]:
-    """Invoke Qwen3 4B with structured output validation and one targeted retry."""
+    """Invoke the local model with structured output validation and one targeted retry."""
     if not passages:
         return build_no_match_message(query), {
             "prompt_eval_count": 0,
@@ -565,11 +566,12 @@ def generate_answer_with_meta(
                 history_questions=history_questions,
             )
 
-        if check["valid"] and _repeats_instructions(check["answer"], f"{SYSTEM_PROMPT_BILINGUAL}\n{hint}"):
-            if check["status"] == "insufficient_evidence":
-                check["answer"] = ""  # The standard message is shown instead.
-            else:
-                check = {"valid": False, "reason": "reasoning_or_prompt_leak"}
+        if (
+            check["valid"]
+            and check["status"] != "insufficient_evidence"
+            and _repeats_instructions(check["answer"], f"{SYSTEM_PROMPT_BILINGUAL}\n{hint}")
+        ):
+            check = {"valid": False, "reason": "reasoning_or_prompt_leak"}
 
         if check["valid"]:
             status = check["status"]
@@ -578,8 +580,8 @@ def generate_answer_with_meta(
             usage["attempts"] = attempt + 1
             usage["source_ids"] = list(supplied)
             if status == "insufficient_evidence":
-                ans = check["answer"] or build_insufficient_evidence_message(query)
-                return ans, {**usage, "no_evidence": True}
+                # The model's own wording is unchecked and may state an unrelated fact.
+                return build_insufficient_evidence_message(query), {**usage, "no_evidence": True}
             return check["answer"], usage
 
         last_reason = str(check.get("reason") or "validation_failed")
@@ -800,7 +802,7 @@ def answer_with_ollama(
     history: Optional[list[dict[str, str]]] = None,
     dependency_info: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
-    """Generate a grounded answer via Qwen3 4B for normal document questions."""
+    """Generate a grounded answer via the local model for normal document questions."""
     numbered = attach_source_ids(passages)
     if not numbered:
         return {

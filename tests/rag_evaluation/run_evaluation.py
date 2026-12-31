@@ -6,7 +6,7 @@ question repetition, unsupported claims, missing-info handling, conversation
 contamination, and latency).
 
 Never mutates production documents. Use `--mode retrieval` for fast retrieval
-metrics or `--mode full` for live Qwen3 4B end-to-end verification.
+metrics or `--mode full` for live end-to-end verification with the local model.
 
 Usage:
   python tests/rag_evaluation/run_evaluation.py --mode full --max-questions 10

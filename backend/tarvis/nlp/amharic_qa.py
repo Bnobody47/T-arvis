@@ -2,7 +2,7 @@
 
 IMPORTANT:
 - Contains ZERO hardcoded answers and ZERO document-specific bypass functions.
-- Normal document questions are ALWAYS composed by the configured LLM (qwen3:4b).
+- Normal document questions are ALWAYS composed by the configured LLM (gemma4:e2b).
 - Validates answers strictly for:
   1. Valid JSON matching {"answer", "sources", "status"}
   2. Non-empty final answer and allowed status enum

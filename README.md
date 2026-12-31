@@ -8,7 +8,7 @@ computers: documents, search and the AI model (Ollama). No outside AI service is
 You need [Docker](https://docs.docker.com/get-docker/) and [Ollama](https://ollama.com) with two models:
 
 ```bash
-ollama pull qwen3:4b
+ollama pull gemma4:e2b
 ollama pull bge-m3
 ```
 
@@ -68,13 +68,13 @@ User Question
   → Hybrid Retrieval (PostgreSQL FTS + normalized Amharic + exact clause/article + bge-m3 vectors, RRF)
   → Evidence-Based Reranking, Deduplication & Neighbor Expansion
   → Token-Budgeted Context Construction (original text + article/clause/table metadata)
-  → Local Qwen3 4B Generation (native /api/chat, structured JSON schema)
+  → Local Gemma 4 E2B Generation (native /api/chat, structured JSON schema)
   → Strict Validation (language, echo, reasoning, citations, numbers, names, negation, opposing roles) + 1 retry
   → Final Answer with File · Page · Article/Clause Citations
 ```
 
 ### Key Safeguards
-- **No hardcoded answers:** Normal document questions are always composed by `qwen3:4b` (`answer_source == "ollama"`).
+- **No hardcoded answers:** Normal document questions are always composed by `gemma4:e2b` (`answer_source == "ollama"`).
 - **Document & workspace isolation:** Selected documents and workspaces are strictly enforced across retrieval, reranking, neighbor expansion, downloads, and conversations.
 - **Original vs normalized text:** Original wording, opposing roles (`አከራይ` vs `ተከራይ`), negations, and blank table cells are preserved verbatim in `original_text`; orthographic normalization (`ሥ`/`ስ`, `ፀ`/`ጸ`, `ኃ`/`ሀ`, `ስዓት`/`ሰዓት`) lives only in `normalized_text` for retrieval.
 - **Embedding compatibility:** Stored vectors carry `(model_name, dim)` and are never mixed across models.
